@@ -11,6 +11,7 @@ import com.autograder.shared.contracts.Criterion;
 import com.autograder.shared.contracts.TestCase;
 import jakarta.validation.Valid;
 import jakarta.validation.constraints.NotBlank;
+import jakarta.validation.constraints.Size;
 import java.time.Instant;
 import java.util.List;
 import java.util.UUID;
@@ -34,9 +35,9 @@ public class CourseController {
         this.currentUser = currentUser;
     }
 
-    public record CourseRequest(@NotBlank String name, String description) { }
+    public record CourseRequest(@NotBlank @Size(max = 255) String name, String description) { }
     public record JoinRequest(@NotBlank String inviteCode) { }
-    public record AssignmentRequest(@NotBlank String title, String description, String language, Instant dueDate,
+    public record AssignmentRequest(@NotBlank @Size(max = 255) String title, String description, String language, Instant dueDate,
                                     Integer testsWeight) { }
     public record CourseView(UUID id, String name, String description, String inviteCode, UUID teacherId, Instant createdAt) {
         static CourseView from(Course course) {

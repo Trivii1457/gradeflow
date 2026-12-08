@@ -67,7 +67,10 @@ public class EvaluationService {
             return;
         }
         try {
-            List<TestCase> cases = assignment.getTestCases();
+            // Visible cases first: /tmp outlives a case, and the student sees the output of visible ones, so a
+            // hidden stdin must never be read before them.
+            List<TestCase> cases = assignment.getTestCases().stream()
+                    .sorted(java.util.Comparator.comparing(TestCase::hidden)).toList();
             List<SandboxResult> results = sandbox.run(submission.getFiles(), cases.stream().map(TestCase::stdin).toList());
             List<TestResult> tests = TestComparator.compare(cases, results);
             String statement = assignment.getTitle() + "\n\n" + assignment.getDescription();

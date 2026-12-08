@@ -20,7 +20,17 @@ import java.util.Base64;
 import java.util.List;
 import java.util.Map;
 import java.util.concurrent.atomic.AtomicReference;
+import com.sun.net.httpserver.HttpHandler;
+import com.sun.net.httpserver.HttpServer;
+import java.io.OutputStream;
+import java.net.InetAddress;
+import java.net.InetSocketAddress;
+import java.net.URI;
+import java.util.concurrent.Executors;
+import java.util.concurrent.atomic.AtomicLong;
+import org.junit.jupiter.api.AfterEach;
 import org.junit.jupiter.api.BeforeEach;
+import org.junit.jupiter.api.Timeout;
 import org.junit.jupiter.api.Test;
 import org.springframework.http.HttpMethod;
 import org.springframework.http.HttpStatus;
@@ -41,15 +51,49 @@ class RailwaySandboxExecutorTest {
     private MockRestServiceServer server;
     private SandboxProperties props;
     private RailwaySandboxExecutor executor;
+    private RestClient.Builder builder;
+    private HttpServer logsServer;
+    private volatile HttpHandler logsHandler;
+    private final AtomicReference<com.sun.net.httpserver.Headers> logsHeaders = new AtomicReference<>();
+    private final AtomicReference<String> logsBase = new AtomicReference<>();
+    private final AtomicLong destroyedAt = new AtomicLong();
 
     @BeforeEach
     void setUp() {
-        RestClient.Builder builder = RestClient.builder();
+        builder = RestClient.builder();
         server = MockRestServiceServer.bindTo(builder).build();
         props = new SandboxProperties();
         props.setRailwayToken(TOKEN);
         props.setRailwayEnvironmentId("env-1");
-        executor = new RailwaySandboxExecutor(props, builder.build(), builder.build(), 1);
+        try {
+            logsServer = HttpServer.create(new InetSocketAddress(InetAddress.getLoopbackAddress(), 0), 0);
+        } catch (java.io.IOException e) {
+            throw new IllegalStateException(e);
+        }
+        logsServer.setExecutor(Executors.newCachedThreadPool());
+        logsServer.createContext("/", ex -> {
+            logsHeaders.set(ex.getRequestHeaders());
+            logsHandler.handle(ex);
+        });
+        logsServer.start();
+        executor = executorWith(60_000);
+    }
+
+    @AfterEach
+    void stopLogsServer() {
+        logsServer.stop(0);
+    }
+
+    /** Executor whose log stream is read from the local server instead of the session baseUrl. */
+    private RailwaySandboxExecutor executorWith(long streamMillis) {
+        int port = logsServer.getAddress().getPort();
+        return new RailwaySandboxExecutor(props, builder.build(), 1, streamMillis) {
+            @Override
+            URI logsUri(String baseUrl) {
+                logsBase.set(baseUrl);
+                return URI.create("http://127.0.0.1:" + port + "/http/exec/job/logs?follow=true");
+            }
+        };
     }
 
     @Test
@@ -68,16 +112,16 @@ class RailwaySandboxExecutorTest {
         server.expect(requestTo(BASE + "/http/exec/job/stdin?close=true"))
                 .andExpect(header("Authorization", "Bearer " + SESSION_TOKEN))
                 .andExpect(headerDoesNotExist("Project-Access-Token")).andRespond(withNoContent());
-        server.expect(requestTo(BASE + "/http/exec/job/logs?follow=true"))
-                .andExpect(header("Authorization", "Bearer " + SESSION_TOKEN))
-                .andExpect(headerDoesNotExist("Project-Access-Token"))
-                .andRespond(withSuccess(logs(resultJson("hi\n"), 0), MediaType.TEXT_PLAIN));
+        serveLogs(logs(resultJson("hi\n"), 0));
         expectDestroy();
 
         List<SandboxResult> r = executor.run(FILES, List.of(""));
 
         assertThat(r).singleElement().satisfies(x -> assertThat(x.stdout()).isEqualTo("hi\n"));
         server.verify();
+        assertThat(logsBase.get()).isEqualTo(BASE);
+        assertThat(logsHeaders.get().getFirst("Authorization")).isEqualTo("Bearer " + SESSION_TOKEN);
+        assertThat(logsHeaders.get().containsKey("Project-Access-Token")).isFalse();
         assertThat(input.get().get("networkIsolation").asText()).isEqualTo("ISOLATED");
         assertThat(input.get().get("idleTimeoutMinutes").asInt()).isEqualTo(5);
         assertThat(input.get().has("variables")).isFalse();
@@ -91,8 +135,7 @@ class RailwaySandboxExecutorTest {
         server.expect(requestTo(BASE + "/http/exec")).andExpect(r -> exec.set(body(r).get("command").asText()))
                 .andRespond(withStatus(HttpStatus.ACCEPTED));
         server.expect(requestTo(BASE + "/http/exec/job/stdin?close=true")).andRespond(withNoContent());
-        server.expect(requestTo(BASE + "/http/exec/job/logs?follow=true"))
-                .andRespond(withSuccess(logs(resultJson("x"), 0), MediaType.TEXT_PLAIN));
+        serveLogs(logs(resultJson("x"), 0));
         expectDestroy();
 
         executor.run(FILES, List.of(""));
@@ -169,17 +212,181 @@ class RailwaySandboxExecutorTest {
     @Test
     void failureToDestroyDoesNotChangeTheResult() {
         expectRunToLogs(logs(resultJson("ok"), 0));
-        server.expect(requestTo(GRAPHQL)).andExpect(content().string(containsString("sandboxDestroy")))
-                .andRespond(withStatus(HttpStatus.INTERNAL_SERVER_ERROR));
+        for (int i = 0; i < 2; i++) { // one retry
+            server.expect(requestTo(GRAPHQL)).andExpect(content().string(containsString("sandboxDestroy")))
+                    .andRespond(withStatus(HttpStatus.INTERNAL_SERVER_ERROR));
+        }
 
         assertThat(executor.run(FILES, List.of(""))).hasSize(1);
         server.verify();
     }
 
     @Test
-    void emptyStdinsIsRejectedBeforeCreatingAnything() {
-        assertThatThrownBy(() -> executor.run(FILES, List.of())).isInstanceOf(IllegalArgumentException.class);
+    void destroyIsRetriedOnce() {
+        expectRunToLogs(logs(resultJson("ok"), 0));
+        server.expect(requestTo(GRAPHQL)).andExpect(content().string(containsString("sandboxDestroy")))
+                .andRespond(withStatus(HttpStatus.INTERNAL_SERVER_ERROR));
+        expectDestroy();
+
+        assertThat(executor.run(FILES, List.of(""))).hasSize(1);
         server.verify();
+    }
+
+    @Test
+    void waitsWhileCreatingThenRuns() {
+        expectCreate();
+        server.expect(requestTo(GRAPHQL)).andExpect(content().string(containsString("sandbox(")))
+                .andRespond(gql("{\"sandbox\":{\"id\":\"vm-1\",\"status\":\"CREATING\"}}"));
+        expectRunning();
+        expectSession();
+        server.expect(requestTo(BASE + "/http/exec")).andRespond(withStatus(HttpStatus.ACCEPTED));
+        server.expect(requestTo(BASE + "/http/exec/job/stdin?close=true")).andRespond(withNoContent());
+        serveLogs(logs(resultJson("ok"), 0));
+        expectDestroy();
+
+        assertThat(executor.run(FILES, List.of(""))).hasSize(1);
+        server.verify();
+    }
+
+    @Test
+    void parseFailureDestroysTheSandbox() {
+        expectRunToLogs(logs("this is not json", 0));
+        expectDestroy();
+
+        assertThatThrownBy(() -> executor.run(FILES, List.of(""))).isInstanceOf(SandboxException.class);
+        server.verify();
+    }
+
+    @Test
+    void nonHttpsBaseUrlIsRejectedAndSandboxDestroyed() {
+        expectCreate();
+        expectRunning();
+        server.expect(requestTo(SESSIONS)).andRespond(withSuccess(
+                "{\"baseUrl\":\"http://ssh.example\",\"token\":\"" + SESSION_TOKEN + "\"}",
+                MediaType.APPLICATION_JSON));
+        expectDestroy();
+
+        assertThatThrownBy(() -> executor.run(FILES, List.of(""))).isInstanceOf(SandboxException.class);
+        server.verify();
+    }
+
+    @Test
+    void interruptWhilePollingFailsDestroysAndKeepsTheFlag() {
+        expectCreate();
+        server.expect(requestTo(GRAPHQL)).andExpect(content().string(containsString("sandbox(")))
+                .andRespond(gql("{\"sandbox\":{\"id\":\"vm-1\",\"status\":\"CREATING\"}}"));
+        expectDestroy();
+
+        Thread.currentThread().interrupt();
+        try {
+            assertThatThrownBy(() -> executor.run(FILES, List.of(""))).isInstanceOf(SandboxException.class);
+            assertThat(Thread.currentThread().isInterrupted()).isTrue();
+        } finally {
+            Thread.interrupted();
+        }
+        server.verify();
+    }
+
+    // Streams over a real socket: aborting must drop the connection without reading the rest.
+
+    private static final String PREFIX = "{\"type\":\"stdout\",\"data\":\"";
+
+    @Test
+    @Timeout(10)
+    void trickleStreamAbortsAtTheDeadlineAndDestroysAtOnce() {
+        executor = executorWith(500);
+        logsHandler = trickle(PREFIX);
+        assertAbortsPromptly("in time", 1500);
+    }
+
+    @Test
+    @Timeout(10)
+    void silentServerAbortsAtTheDeadlineAndDestroysAtOnce() {
+        executor = executorWith(500);
+        logsHandler = ex -> {
+            ex.sendResponseHeaders(200, 0);
+            ex.getResponseBody().flush();
+            sleepQuietly(8000);
+        };
+        assertAbortsPromptly("in time", 1500);
+    }
+
+    @Test
+    @Timeout(10)
+    void oversizedOutputThenEndlessStreamAbortsAtOnce() {
+        props.setMaxResultBytes(10);
+        logsHandler = trickle("{\"type\":\"stdout\",\"data\":\"AAAAAAAAAAAAAAAAAAAA\"}\n");
+        assertAbortsPromptly("exceeded", 1500);
+    }
+
+    @Test
+    @Timeout(10)
+    void interruptDuringTheStreamAbortsAtOnceAndKeepsTheFlag() {
+        logsHandler = trickle(PREFIX);
+        assertInterruptAborts();
+    }
+
+    @Test
+    @Timeout(10)
+    void interruptWhileTheServerIsSilentAbortsAtOnceAndKeepsTheFlag() {
+        logsHandler = ex -> {
+            ex.sendResponseHeaders(200, 0);
+            ex.getResponseBody().flush();
+            sleepQuietly(8000);
+        };
+        assertInterruptAborts();
+    }
+
+    private void assertInterruptAborts() {
+        Thread caller = Thread.currentThread();
+        new Thread(() -> {
+            sleepQuietly(300);
+            caller.interrupt();
+        }).start();
+        try {
+            assertAbortsPromptly("interrupted", 1500);
+            assertThat(Thread.currentThread().isInterrupted()).isTrue();
+        } finally {
+            Thread.interrupted();
+        }
+    }
+
+    private void assertAbortsPromptly(String message, long maxMillis) {
+        expectUntilSession();
+        server.expect(requestTo(BASE + "/http/exec")).andRespond(withStatus(HttpStatus.ACCEPTED));
+        server.expect(requestTo(BASE + "/http/exec/job/stdin?close=true")).andRespond(withNoContent());
+        expectDestroy();
+
+        long start = System.nanoTime();
+        assertThatThrownBy(() -> executor.run(FILES, List.of(""))).isInstanceOf(SandboxException.class)
+                .hasMessageContaining(message);
+        assertThat((System.nanoTime() - start) / 1_000_000).as("total ms").isLessThan(maxMillis);
+        assertThat((destroyedAt.get() - start) / 1_000_000).as("ms until destroy").isLessThan(maxMillis);
+        server.verify();
+    }
+
+    private static HttpHandler trickle(String prefix) {
+        return ex -> {
+            ex.sendResponseHeaders(200, 0);
+            try (OutputStream out = ex.getResponseBody()) {
+                out.write(prefix.getBytes(StandardCharsets.UTF_8));
+                while (true) {
+                    out.write('a');
+                    out.flush();
+                    Thread.sleep(20);
+                }
+            } catch (java.io.IOException | InterruptedException e) {
+                // the client dropped the connection: what the test wants
+            }
+        };
+    }
+
+    private static void sleepQuietly(long millis) {
+        try {
+            Thread.sleep(millis);
+        } catch (InterruptedException e) {
+            Thread.currentThread().interrupt();
+        }
     }
 
     // --- helpers
@@ -188,8 +395,17 @@ class RailwaySandboxExecutorTest {
         expectUntilSession();
         server.expect(requestTo(BASE + "/http/exec")).andRespond(withStatus(HttpStatus.ACCEPTED));
         server.expect(requestTo(BASE + "/http/exec/job/stdin?close=true")).andRespond(withNoContent());
-        server.expect(requestTo(BASE + "/http/exec/job/logs?follow=true"))
-                .andRespond(withSuccess(logsBody, MediaType.TEXT_PLAIN));
+        serveLogs(logsBody);
+    }
+
+    private void serveLogs(String body) {
+        logsHandler = ex -> {
+            byte[] bytes = body.getBytes(StandardCharsets.UTF_8);
+            ex.sendResponseHeaders(200, bytes.length);
+            try (OutputStream out = ex.getResponseBody()) {
+                out.write(bytes);
+            }
+        };
     }
 
     private void expectUntilSession() {
@@ -217,6 +433,7 @@ class RailwaySandboxExecutorTest {
 
     private void expectDestroy() {
         server.expect(requestTo(GRAPHQL)).andExpect(content().string(containsString("sandboxDestroy")))
+                .andExpect(r -> destroyedAt.set(System.nanoTime()))
                 .andExpect(r -> assertThat(body(r).at("/variables/i").asText()).isEqualTo("vm-1"))
                 .andRespond(gql("{\"sandboxDestroy\":{\"id\":\"vm-1\",\"status\":\"RUNNING\"}}"));
     }

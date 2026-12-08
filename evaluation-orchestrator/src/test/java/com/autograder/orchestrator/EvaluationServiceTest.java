@@ -110,6 +110,17 @@ class EvaluationServiceTest {
     }
 
     @Test
+    void visibleCasesRunBeforeHiddenOnes() {
+        java.util.Collections.reverse(assignment.getTestCases()); // hidden "b" first
+        sandboxReturns(0, "3\n", "4\n");
+
+        service.evaluate(submission.getId());
+
+        org.mockito.Mockito.verify(sandbox).run(submission.getFiles(), List.of("1 2", "2 2"));
+        assertThat(statuses).last().isEqualTo(SubmissionStatus.GRADED);
+    }
+
+    @Test
     void sendsTitleAndDescriptionAsStatement() {
         sandboxReturns(0, "3", "4");
         service.evaluate(submission.getId());

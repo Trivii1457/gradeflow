@@ -366,6 +366,39 @@ class SubmissionApiIntegrationTest {
     }
 
     @Test
+    void validationTextsIgnoreAcceptLanguage() {
+        HttpHeaders headers = new HttpHeaders();
+        headers.setContentType(MediaType.APPLICATION_JSON);
+        headers.set(HttpHeaders.ACCEPT_LANGUAGE, "es-CO,es;q=0.9");
+        Map body = rest.exchange("/api/v1/auth/register", HttpMethod.POST, new HttpEntity<>(Map.of("email", "es@example.com",
+                "password", "short", "fullName", "Es", "role", "STUDENT"), headers), Map.class).getBody();
+        assertThat(body).containsEntry("detail", "password: size must be between 8 and 72");
+    }
+
+    @Test
+    void valuesThatDoNotFitAre400() {
+        String[] ctx = courseWithTestCases();
+        String tooLong = "x".repeat(256);
+        Map<String, Object> user = Map.of("email", "fit@example.com", "password", "password123", "fullName", "F", "role", "STUDENT");
+        Map<String, Object> longPassword = new java.util.HashMap<>(user);
+        longPassword.put("password", "ñ".repeat(40)); // 40 characters, 80 bytes
+        Map<String, Object> longName = new java.util.HashMap<>(user);
+        longName.put("fullName", tooLong);
+        assertStatus(HttpMethod.POST, "/api/v1/auth/register", null, longPassword);
+        assertStatus(HttpMethod.POST, "/api/v1/auth/register", null, longName);
+        assertStatus(HttpMethod.POST, "/api/v1/courses", ctx[0], Map.of("name", tooLong));
+        String courseId = jdbc.queryForObject("select course_id::text from assignments where id = ?::uuid", String.class, ctx[2]);
+        assertStatus(HttpMethod.POST, "/api/v1/courses/" + courseId + "/assignments", ctx[0], Map.of("title", tooLong));
+        assertStatus(HttpMethod.PUT, "/api/v1/assignments/" + ctx[2] + "/rubric", ctx[0],
+                java.util.List.of(Map.of("name", "Clarity", "description", "", "maxScore", 2.5)));
+    }
+
+    private void assertStatus(HttpMethod method, String url, String token, Object body) {
+        assertThat(rest.exchange(url, method, entity(token, body), Map.class).getStatusCode())
+                .as(url).isEqualTo(HttpStatus.BAD_REQUEST);
+    }
+
+    @Test
     void teacherWithoutCodeIsForbidden() {
         ResponseEntity<Map> response = rest.postForEntity("/api/v1/auth/register",
                 Map.of("email", "nocode@example.com", "password", "Password123!", "fullName", "T", "role", "TEACHER"),

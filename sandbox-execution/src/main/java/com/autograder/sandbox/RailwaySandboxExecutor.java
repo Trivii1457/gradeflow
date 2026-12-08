@@ -6,11 +6,19 @@ import com.fasterxml.jackson.databind.ObjectMapper;
 import java.io.FilterInputStream;
 import java.io.IOException;
 import java.io.InputStream;
+import java.net.HttpURLConnection;
 import java.net.URI;
+import java.net.http.HttpClient;
+import java.net.http.HttpRequest;
+import java.net.http.HttpResponse;
+import java.net.http.HttpTimeoutException;
+import java.time.Duration;
+import java.util.concurrent.Executors;
+import java.util.concurrent.ScheduledExecutorService;
+import java.util.concurrent.ScheduledFuture;
+import java.util.concurrent.atomic.AtomicReference;
 import java.util.List;
 import java.util.Map;
-import java.util.Set;
-import java.util.concurrent.ConcurrentHashMap;
 import java.util.concurrent.TimeUnit;
 import org.slf4j.Logger;
 import org.slf4j.LoggerFactory;
@@ -37,6 +45,11 @@ public class RailwaySandboxExecutor implements SandboxExecutor {
     static final String SESSIONS = "https://backboard.railway.com/api/v1/shell-sessions";
     private static final String PROJECT_TOKEN = "Project-Access-Token";
     private static final long RUNNING_WAIT_NANOS = TimeUnit.SECONDS.toNanos(60);
+    private static final ScheduledExecutorService WATCHDOG = Executors.newSingleThreadScheduledExecutor(task -> {
+        Thread t = new Thread(task, "railway-log-watchdog");
+        t.setDaemon(true);
+        return t;
+    });
     private static final int CONNECT_MS = 10_000;
     private static final int READ_MS = 30_000;
     private static final int LOG_MARGIN_MS = 30_000;
@@ -44,17 +57,18 @@ public class RailwaySandboxExecutor implements SandboxExecutor {
     private final SandboxProperties props;
     private final SandboxRunner runner;
     private final RestClient api;
-    private final RestClient logs;
+    private final HttpClient http = HttpClient.newBuilder().connectTimeout(Duration.ofMillis(CONNECT_MS))
+            .followRedirects(HttpClient.Redirect.NEVER).version(HttpClient.Version.HTTP_1_1).build();
     private final long pollMillis;
-    /** Ids of the VMs this instance created; lets the live test check that none is left. */
-    final Set<String> created = ConcurrentHashMap.newKeySet();
+    private final long streamMillis;
 
     @Autowired
     public RailwaySandboxExecutor(SandboxProperties props) {
-        this(props, client(READ_MS), client((props.getTotalSeconds() + 10) * 1000 + LOG_MARGIN_MS), 500);
+        this(props, client(READ_MS), 500,
+                (props.getTotalSeconds() + 10) * 1000L + LOG_MARGIN_MS);
     }
 
-    RailwaySandboxExecutor(SandboxProperties props, RestClient api, RestClient logs, long pollMillis) {
+    RailwaySandboxExecutor(SandboxProperties props, RestClient api, long pollMillis, long streamMillis) {
         if (isBlank(props.getRailwayToken())) {
             throw new IllegalStateException("RAILWAY_SANDBOX_TOKEN is required when SANDBOX_PROVIDER=railway");
         }
@@ -64,8 +78,8 @@ public class RailwaySandboxExecutor implements SandboxExecutor {
         this.props = props;
         this.runner = new SandboxRunner(props);
         this.api = api;
-        this.logs = logs;
         this.pollMillis = pollMillis;
+        this.streamMillis = streamMillis;
     }
 
     @Override
@@ -83,7 +97,7 @@ public class RailwaySandboxExecutor implements SandboxExecutor {
         if (id.isBlank()) {
             throw new SandboxException("Railway create returned no sandbox id");
         }
-        this.created.add(id);
+        onCreated(id);
         try {
             awaitRunning(id, env);
             JsonNode session = call("session", api, SESSIONS, Map.of(PROJECT_TOKEN, props.getRailwayToken()),
@@ -98,6 +112,7 @@ public class RailwaySandboxExecutor implements SandboxExecutor {
             if (!baseUrl.startsWith("https://") || token.isBlank()) { // the session token goes to this host
                 throw new SandboxException("Railway session answer is invalid");
             }
+            long deadline = System.nanoTime() + TimeUnit.MILLISECONDS.toNanos(streamMillis);
             Map<String, String> auth = Map.of("Authorization", "Bearer " + token);
             long totalSeconds = props.getTotalSeconds() + 10L;
             call("exec", api, baseUrl + "/http/exec", auth, MediaType.APPLICATION_JSON, JSON.writeValueAsBytes(Map.of(
@@ -111,17 +126,22 @@ public class RailwaySandboxExecutor implements SandboxExecutor {
                         checkStatus("stdin", res.getStatusCode().value());
                         return null;
                     });
-            String output = call("logs", logs, baseUrl + "/http/exec/job/logs?follow=true", auth, null, null,
-                    HttpMethod.GET, (req, res) -> {
-                        checkStatus("logs", res.getStatusCode().value());
-                        return readOutput(res.getBody());
-                    });
+            String output = readLogs(baseUrl, token, deadline);
             return runner.parse(output, stdins.size());
         } catch (IOException e) {
             throw new SandboxException("Railway request could not be built (" + e.getClass().getSimpleName() + ")");
         } finally {
             destroy(id, env);
         }
+    }
+
+    /** Called once per VM right after creation; no-op in production, a seam for the live test. */
+    void onCreated(String id) {
+    }
+
+    /** Where the log stream is read from; overridable only so tests can reach a local server. */
+    URI logsUri(String baseUrl) {
+        return URI.create(baseUrl + "/http/exec/job/logs?follow=true");
     }
 
     private String command() {
@@ -153,13 +173,64 @@ public class RailwaySandboxExecutor implements SandboxExecutor {
         }
     }
 
+    /**
+     * Reads the log stream with the JDK client instead of RestClient: RestClient drains the rest of a
+     * response before closing it, which blocks while the server keeps the stream open. A watchdog closes
+     * the stream (dropping the connection) at the deadline or when the caller is interrupted, so a read
+     * that is blocked on a silent server is released too.
+     */
+    private String readLogs(String baseUrl, String token, long deadline) {
+        Thread caller = Thread.currentThread();
+        AtomicReference<InputStream> open = new AtomicReference<>();
+        ScheduledFuture<?> watchdog = WATCHDOG.scheduleAtFixedRate(() -> {
+            if (System.nanoTime() - deadline > 0 || caller.isInterrupted()) {
+                closeQuietly(open.get());
+            }
+        }, 50, 50, TimeUnit.MILLISECONDS);
+        try {
+            HttpRequest request = HttpRequest.newBuilder(logsUri(baseUrl)).header("Authorization", "Bearer " + token)
+                    .timeout(Duration.ofNanos(Math.max(1, deadline - System.nanoTime()))).GET().build();
+            HttpResponse<InputStream> response = http.send(request, HttpResponse.BodyHandlers.ofInputStream());
+            open.set(response.body());
+            try (InputStream body = response.body()) {
+                checkStatus("logs", response.statusCode());
+                return readOutput(body, deadline);
+            }
+        } catch (InterruptedException e) {
+            Thread.currentThread().interrupt();
+            throw new SandboxException("Sandbox execution was interrupted");
+        } catch (SandboxException e) {
+            throw e;
+        } catch (IOException | RuntimeException e) { // also what the watchdog's close looks like from the reader
+            if (Thread.currentThread().isInterrupted()) {
+                throw new SandboxException("Sandbox execution was interrupted");
+            }
+            if (System.nanoTime() - deadline > 0 || e instanceof HttpTimeoutException) {
+                throw new SandboxException("Sandbox output did not finish in time");
+            }
+            throw new SandboxException("Railway logs failed (" + rootName(e) + ")");
+        } finally {
+            watchdog.cancel(false);
+        }
+    }
+
+    private static void closeQuietly(InputStream in) {
+        try {
+            if (in != null) {
+                in.close();
+            }
+        } catch (IOException | RuntimeException e) {
+            // already dropping the connection
+        }
+    }
+
     /** Collects stdout until the exit record; counts while streaming so a huge output is never buffered. */
-    private String readOutput(InputStream body) throws IOException {
+    private String readOutput(InputStream body, long deadline) throws IOException {
         int max = props.getMaxResultBytes();
         StringBuilder out = new StringBuilder();
         Integer exit = null;
         try (MappingIterator<JsonNode> records = JSON.readerFor(JsonNode.class)
-                .readValues(new Limited(body, 2L * max + 65_536))) {
+                .readValues(new Limited(body, 2L * max + 65_536, deadline))) {
             while (exit == null && records.hasNext()) {
                 JsonNode n = records.next();
                 String type = n.path("type").asText();
@@ -183,12 +254,15 @@ public class RailwaySandboxExecutor implements SandboxExecutor {
     }
 
     private void destroy(String id, String env) {
-        try {
-            graphql("destroy", """
-                    mutation($i: String!, $e: String!) { sandboxDestroy(id: $i, environmentId: $e) { id status } }""",
-                    Map.of("i", id, "e", env));
-        } catch (RuntimeException e) {
-            LOG.error("Failed to destroy Railway sandbox {}: {}", id, e.getMessage());
+        for (int attempt = 1; attempt <= 2; attempt++) {
+            try {
+                graphql("destroy", """
+                        mutation($i: String!, $e: String!) { sandboxDestroy(id: $i, environmentId: $e) { id status } }""",
+                        Map.of("i", id, "e", env));
+                return;
+            } catch (RuntimeException e) {
+                LOG.error("Failed to destroy Railway sandbox {} (attempt {}): {}", id, attempt, e.getMessage());
+            }
         }
     }
 
@@ -244,23 +318,42 @@ public class RailwaySandboxExecutor implements SandboxExecutor {
         return s == null || s.isBlank();
     }
 
-    private static RestClient client(int readMillis) {
-        SimpleClientHttpRequestFactory factory = new SimpleClientHttpRequestFactory();
+    static RestClient client(int readMillis) {
+        SimpleClientHttpRequestFactory factory = new SimpleClientHttpRequestFactory() {
+            @Override
+            protected void prepareConnection(HttpURLConnection connection, String httpMethod) throws IOException {
+                super.prepareConnection(connection, httpMethod);
+                connection.setInstanceFollowRedirects(false); // a redirect must never carry a token to another host
+            }
+        };
         factory.setConnectTimeout(CONNECT_MS);
         factory.setReadTimeout(readMillis);
         return RestClient.builder().requestFactory(factory).build();
     }
 
+    /** Bounds a stream by size and wall-clock time, and stops at once if the thread is interrupted. */
     private static final class Limited extends FilterInputStream {
         private long left;
+        private final long deadline;
 
-        Limited(InputStream in, long limit) {
+        Limited(InputStream in, long limit, long deadline) {
             super(in);
             this.left = limit;
+            this.deadline = deadline;
+        }
+
+        private void check() {
+            if (Thread.currentThread().isInterrupted()) { // keeps the flag for the caller
+                throw new SandboxException("Sandbox execution was interrupted");
+            }
+            if (System.nanoTime() - deadline > 0) {
+                throw new SandboxException("Sandbox output did not finish in time");
+            }
         }
 
         @Override
         public int read() throws IOException {
+            check();
             int c = super.read();
             if (c >= 0 && --left < 0) {
                 throw new SandboxException("Sandbox output is too large");
@@ -270,6 +363,7 @@ public class RailwaySandboxExecutor implements SandboxExecutor {
 
         @Override
         public int read(byte[] b, int off, int len) throws IOException {
+            check();
             int n = super.read(b, off, len);
             if (n > 0 && (left -= n) < 0) {
                 throw new SandboxException("Sandbox output is too large");

@@ -1,4 +1,4 @@
-import base64, json, os, resource, signal, subprocess, sys, tempfile, time
+import base64, ctypes, json, os, resource, signal, subprocess, sys, tempfile, time
 
 # Contract: JSON job on stdin, one JSON result list on stdout. Nothing here may assume Docker: it also
 # runs in a VM as an unprivileged user.
@@ -6,6 +6,9 @@ import base64, json, os, resource, signal, subprocess, sys, tempfile, time
 # raises SandboxException); no defense is built for that. Upgrade if it ever hurts other students.
 OUT, ERR = 16384, 4096
 resource.setrlimit(resource.RLIMIT_FSIZE, (1 << 20, 1 << 20))  # bounds endless output
+# PR_SET_DUMPABLE=0: student code has this uid, and must not read the other stdins in /proc/<runner>/mem or fd
+if ctypes.CDLL(None).prctl(4, 0, 0, 0, 0) != 0:
+    sys.exit('prctl failed')
 job = json.load(sys.stdin)
 deadline = time.monotonic() + job['totalSeconds']
 results = []

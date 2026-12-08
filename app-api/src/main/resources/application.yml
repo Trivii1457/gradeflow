@@ -7,7 +7,17 @@ spring:
     url: ${SPRING_DATASOURCE_URL:jdbc:postgresql://localhost:5432/autograder}
     username: ${SPRING_DATASOURCE_USERNAME:autograder}
     password: ${SPRING_DATASOURCE_PASSWORD:autograder}
+  autoconfigure:
+    # JWT filter authenticates; the default in-memory user is unused and logs a generated password
+    exclude: org.springframework.boot.autoconfigure.security.servlet.UserDetailsServiceAutoConfiguration
+  web: # error texts are part of the contract: always English, whatever Accept-Language says
+    locale: en
+    locale-resolver: fixed
+  jackson:
+    deserialization:
+      accept-float-as-int: false # 2.5 is a 400, not a silent 2
   jpa:
+    open-in-view: false
     hibernate:
       ddl-auto: validate
   flyway:

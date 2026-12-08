@@ -111,6 +111,20 @@ abstract class AbstractSandboxExecutorTest {
     }
 
     @Test
+    void studentCodeCannotReadTheRunner() { // it holds the stdin of every case
+        String main = """
+                import os
+                for f in (lambda p: os.listdir(p + '/fd'), lambda p: open(p + '/mem', 'rb')):
+                    try:
+                        f('/proc/%d' % os.getppid())
+                        print('readable')
+                    except PermissionError:
+                        print('blocked')
+                """;
+        assertThat(executor.run(Map.of("main.py", main), List.of("")).get(0).stdout()).isEqualTo("blocked\nblocked\n");
+    }
+
+    @Test
     void networkIsUnavailable() {
         String main = "import socket\ntry:\n    socket.create_connection(('1.1.1.1', 80), 2)\n    print('open')\n"
                 + "except OSError:\n    print('blocked')\n";

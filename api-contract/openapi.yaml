@@ -1,22 +1,83 @@
 openapi: 3.0.3
 info:
   title: GradeFlow API
-  version: 0.2.0
+  version: 1.0.0
+  license:
+    name: MIT
+    url: https://opensource.org/licenses/MIT
   description: >-
-    Fase 2 - identidad, cursos, matrículas y submissions protegidas.
-    Excepción: una petición CORS de un origen no permitido recibe 403 en texto plano
-    (no problem+json) y sin cabecera Access-Control-Allow-Origin; el navegador no expone ese cuerpo a la página.
+    API REST de GradeFlow, un autocalificador de código Python. Un docente crea cursos y asignaciones con casos
+    de prueba y rúbrica; un estudiante entrega uno o varios archivos .py; un worker los ejecuta en un sandbox,
+    una IA evalúa la rúbrica y la API entrega una nota de 0 a 5 con reporte y anotaciones por línea.
+    La guía para construir el frontend está en docs/frontend-integration.md.
+
+
+    Autenticación: JWT en la cabecera `Authorization: Bearer <accessToken>`. Todo `/api/v1/**` la exige salvo
+    `/api/v1/auth/**`. No hay refresh token ni logout; `expiresIn` está en MILISEGUNDOS (86400000 = 24 h por defecto).
+
+
+    Errores: `application/problem+json` (RFC 9457). El campo `detail` está en inglés y es estable; no lo muestres
+    tal cual si puedes mostrar un texto propio. Las respuestas 401 y 403 que genera la capa de seguridad solo traen
+    `status` y `detail`. Cualquier endpoint puede responder además 400 (cuerpo ilegible, UUID mal formado) y 500
+    (`Internal server error`).
+
+
+    Excepción: una petición CORS de un origen no permitido recibe 403 en texto plano (no problem+json) y sin
+    cabecera Access-Control-Allow-Origin; el navegador no expone ese cuerpo a la página.
 servers:
   - url: http://localhost:8080
-    description: Desarrollo local
+    description: 'Desarrollo local'
+  - url: https://PENDIENTE-URL-DE-PRODUCCION
+    description: 'Producción (Railway). Sustituir cuando se conozca el dominio.'
 security:
   - bearerAuth: []
+tags:
+  - name: Auth
+    description: 'Registro, login e identidad.'
+  - name: Courses
+    description: 'Cursos y matrículas.'
+  - name: Assignments
+    description: 'Asignaciones, casos de prueba y rúbrica.'
+  - name: Submissions
+    description: 'Entregas, estado, lista y reporte.'
+  - name: Ops
+    description: 'Salud del servicio.'
 paths:
+  /actuator/health:
+    get:
+      operationId: health
+      security: []
+      tags: [Ops]
+      summary: 'Salud del servicio (sin autenticación)'
+      description: 'Sirve para despertar o comprobar el servidor. No incluye Redis, que es opcional.'
+      responses:
+        '200':
+          description: 'El servicio y sus dependencias obligatorias responden.'
+          content:
+            application/json:
+              schema:
+                type: object
+                required: [status]
+                properties:
+                  status: { type: string, enum: [UP] }
+        '503':
+          description: 'Alguna dependencia obligatoria (PostgreSQL o RabbitMQ) no responde.'
+          content:
+            application/json:
+              schema:
+                type: object
+                required: [status]
+                properties:
+                  status: { type: string, enum: [DOWN] }
   /api/v1/auth/register:
     post:
+      operationId: register
       security: []
       tags: [Auth]
-      summary: Registra un estudiante o profesor
+      summary: 'Registra un estudiante o un docente'
+      description: >-
+        Para `role: TEACHER` hace falta `teacherCode`, el código que el operador del despliegue entrega a los docentes.
+        `ADMIN` no se puede registrar. El correo se guarda en minúsculas. `teacherCode` se ignora si el rol es STUDENT.
       requestBody:
         required: true
         content:
@@ -24,18 +85,33 @@ paths:
             schema: { $ref: '#/components/schemas/RegisterRequest' }
       responses:
         '201':
-          description: Usuario creado con token JWT.
+          description: 'Usuario creado, con su token.'
           content:
             application/json:
               schema: { $ref: '#/components/schemas/AuthResponse' }
-        '400': { $ref: '#/components/responses/BadRequest' }
-        '403': { $ref: '#/components/responses/Forbidden' }
-        '409': { $ref: '#/components/responses/Conflict' }
+        '400':
+          description: >-
+            Validación de campos (`email: must be a well-formed email address`, `password: size must be between 8 and 72`,
+            `fullName: must not be blank`; varios errores se unen con `; `), rol desconocido, `Password exceeds 72 bytes` o `ADMIN registration is not allowed`.
+          content:
+            application/problem+json:
+              schema: { $ref: '#/components/schemas/ErrorResponse' }
+        '403':
+          description: '`Invalid teacher signup code`: el rol es TEACHER y el código falta o no coincide.'
+          content:
+            application/problem+json:
+              schema: { $ref: '#/components/schemas/ErrorResponse' }
+        '409':
+          description: '`Email already registered`.'
+          content:
+            application/problem+json:
+              schema: { $ref: '#/components/schemas/ErrorResponse' }
   /api/v1/auth/login:
     post:
+      operationId: login
       security: []
       tags: [Auth]
-      summary: Autentica un usuario
+      summary: 'Autentica un usuario'
       requestBody:
         required: true
         content:
@@ -43,33 +119,38 @@ paths:
             schema: { $ref: '#/components/schemas/LoginRequest' }
       responses:
         '200':
-          description: Token JWT emitido.
+          description: 'Token JWT emitido.'
           content:
             application/json:
               schema: { $ref: '#/components/schemas/AuthResponse' }
-        '400': { $ref: '#/components/responses/BadRequest' }
-        '401': { $ref: '#/components/responses/Unauthorized' }
+        '400':
+          description: 'Correo mal formado o contraseña vacía.'
+          content:
+            application/problem+json:
+              schema: { $ref: '#/components/schemas/ErrorResponse' }
+        '401':
+          description: '`Invalid credentials`: el correo no existe o la contraseña no coincide (no se distingue).'
+          content:
+            application/problem+json:
+              schema: { $ref: '#/components/schemas/ErrorResponse' }
   /api/v1/me:
     get:
+      operationId: getMe
       tags: [Auth]
-      summary: Identidad del token actual
+      summary: 'Identidad del token actual'
+      description: 'Lee el token, no la base de datos; no trae `fullName`. Sirve para comprobar que el token sigue vigente.'
       responses:
         '200':
-          description: Datos tomados del token.
+          description: 'Datos tomados del token.'
           content:
             application/json:
-              schema:
-                type: object
-                required: [id, email, role]
-                properties:
-                  id: { type: string, format: uuid }
-                  email: { type: string, format: email }
-                  role: { type: string, enum: [ADMIN, TEACHER, STUDENT] }
+              schema: { $ref: '#/components/schemas/Me' }
         '401': { $ref: '#/components/responses/Unauthorized' }
   /api/v1/courses:
     post:
+      operationId: createCourse
       tags: [Courses]
-      summary: Crea un curso
+      summary: 'Crea un curso (TEACHER o ADMIN)'
       requestBody:
         required: true
         content:
@@ -77,18 +158,25 @@ paths:
             schema: { $ref: '#/components/schemas/CourseRequest' }
       responses:
         '200':
-          description: Curso creado con inviteCode.
+          description: 'Curso creado, con su `inviteCode`.'
           content:
             application/json:
               schema: { $ref: '#/components/schemas/Course' }
+        '400': { $ref: '#/components/responses/BadRequest' }
         '401': { $ref: '#/components/responses/Unauthorized' }
-        '403': { $ref: '#/components/responses/Forbidden' }
+        '403':
+          description: '`Insufficient permissions`: un STUDENT no crea cursos.'
+          content:
+            application/problem+json:
+              schema: { $ref: '#/components/schemas/ErrorResponse' }
     get:
+      operationId: listCourses
       tags: [Courses]
-      summary: Lista cursos visibles para el usuario autenticado
+      summary: 'Lista los cursos del usuario'
+      description: 'Docente, los suyos. Estudiante, aquellos en los que está matriculado. ADMIN, todos. Sin paginación.'
       responses:
         '200':
-          description: Cursos del profesor, matrículas del estudiante o todos para admin.
+          description: 'Cursos visibles; lista vacía si no hay ninguno.'
           content:
             application/json:
               schema:
@@ -97,8 +185,10 @@ paths:
         '401': { $ref: '#/components/responses/Unauthorized' }
   /api/v1/courses/join:
     post:
+      operationId: joinCourse
       tags: [Courses]
-      summary: Matricula al estudiante mediante inviteCode
+      summary: 'Matricula al estudiante con un código de invitación'
+      description: 'El código se compara sin distinguir mayúsculas ni espacios laterales.'
       requestBody:
         required: true
         content:
@@ -106,20 +196,37 @@ paths:
             schema: { $ref: '#/components/schemas/JoinRequest' }
       responses:
         '200':
-          description: Matrícula creada.
+          description: 'Matrícula creada.'
           content:
             application/json:
               schema: { $ref: '#/components/schemas/Enrollment' }
+        '400': { $ref: '#/components/responses/BadRequest' }
         '401': { $ref: '#/components/responses/Unauthorized' }
-        '403': { $ref: '#/components/responses/Forbidden' }
-        '404': { $ref: '#/components/responses/NotFound' }
-        '409': { $ref: '#/components/responses/Conflict' }
+        '403':
+          description: '`Insufficient permissions`: solo un STUDENT se matricula.'
+          content:
+            application/problem+json:
+              schema: { $ref: '#/components/schemas/ErrorResponse' }
+        '404':
+          description: '`Course not found`: ningún curso tiene ese código.'
+          content:
+            application/problem+json:
+              schema: { $ref: '#/components/schemas/ErrorResponse' }
+        '409':
+          description: '`Student is already enrolled`.'
+          content:
+            application/problem+json:
+              schema: { $ref: '#/components/schemas/ErrorResponse' }
   /api/v1/courses/{courseId}/assignments:
     parameters:
       - $ref: '#/components/parameters/CourseId'
     post:
+      operationId: createAssignment
       tags: [Assignments]
-      summary: Crea una tarea dentro de un curso
+      summary: 'Crea una asignación dentro de un curso (docente del curso o ADMIN)'
+      description: >-
+        La asignación nace sin casos de prueba ni rúbrica (`ready: false`) y no acepta entregas hasta tener
+        al menos un caso y un criterio. Después de crearla no se pueden cambiar título, descripción, plazo ni peso.
       requestBody:
         required: true
         content:
@@ -127,48 +234,77 @@ paths:
             schema: { $ref: '#/components/schemas/AssignmentRequest' }
       responses:
         '200':
-          description: Tarea creada.
+          description: 'Asignación creada.'
           content:
             application/json:
               schema: { $ref: '#/components/schemas/Assignment' }
+        '400':
+          description: >-
+            `title: must not be blank`, `testsWeight must be between 0 and 100`, `Unsupported language: <X>`,
+            `dueDate` que no es una fecha ISO 8601 (`Failed to read request`) o UUID mal formado.
+          content:
+            application/problem+json:
+              schema: { $ref: '#/components/schemas/ErrorResponse' }
         '401': { $ref: '#/components/responses/Unauthorized' }
-        '403': { $ref: '#/components/responses/Forbidden' }
+        '403':
+          description: '`Only the course teacher or an admin may manage assignments`.'
+          content:
+            application/problem+json:
+              schema: { $ref: '#/components/schemas/ErrorResponse' }
         '404': { $ref: '#/components/responses/NotFound' }
     get:
+      operationId: listAssignments
       tags: [Assignments]
-      summary: Lista tareas accesibles del curso
+      summary: 'Lista las asignaciones de un curso'
+      description: 'Docente del curso, estudiante matriculado o ADMIN. Sin casos ni rúbrica; para eso, el detalle. Sin paginación.'
       responses:
         '200':
-          description: Tareas del curso.
+          description: 'Asignaciones del curso; lista vacía si no hay ninguna.'
           content:
             application/json:
               schema:
                 type: array
                 items: { $ref: '#/components/schemas/Assignment' }
+        '400': { $ref: '#/components/responses/BadRequest' }
         '401': { $ref: '#/components/responses/Unauthorized' }
-        '403': { $ref: '#/components/responses/Forbidden' }
+        '403':
+          description: '`You do not have access to this course`.'
+          content:
+            application/problem+json:
+              schema: { $ref: '#/components/schemas/ErrorResponse' }
         '404': { $ref: '#/components/responses/NotFound' }
   /api/v1/assignments/{assignmentId}:
     parameters:
       - $ref: '#/components/parameters/AssignmentId'
     get:
+      operationId: getAssignment
       tags: [Assignments]
-      summary: Detalle de tarea con casos de prueba y rúbrica
+      summary: 'Detalle de una asignación con casos de prueba y rúbrica'
+      description: 'El estudiante no recibe los casos con `hidden: true`.'
       responses:
         '200':
-          description: Detalle de la tarea.
+          description: 'Detalle de la asignación.'
           content:
             application/json:
               schema: { $ref: '#/components/schemas/AssignmentDetail' }
+        '400': { $ref: '#/components/responses/BadRequest' }
         '401': { $ref: '#/components/responses/Unauthorized' }
-        '403': { $ref: '#/components/responses/Forbidden' }
+        '403':
+          description: '`You do not have access to this assignment`.'
+          content:
+            application/problem+json:
+              schema: { $ref: '#/components/schemas/ErrorResponse' }
         '404': { $ref: '#/components/responses/NotFound' }
   /api/v1/assignments/{assignmentId}/test-cases:
     parameters:
       - $ref: '#/components/parameters/AssignmentId'
     put:
+      operationId: replaceTestCases
       tags: [Assignments]
-      summary: Reemplaza todos los casos de prueba (máximo 20; vacío es válido)
+      summary: 'Reemplaza todos los casos de prueba (docente del curso o ADMIN; máximo 20; vacío es válido)'
+      description: >-
+        Reemplaza la lista completa: envía siempre todos los casos. Los nombres deben ser únicos tras quitar
+        espacios laterales (se distinguen mayúsculas). No se pueden enviar dos casos con el mismo nombre.
       requestBody:
         required: true
         content:
@@ -179,20 +315,33 @@ paths:
               items: { $ref: '#/components/schemas/TestCase' }
       responses:
         '200':
-          description: Detalle de la tarea actualizado.
+          description: 'Detalle de la asignación actualizado.'
           content:
             application/json:
               schema: { $ref: '#/components/schemas/AssignmentDetail' }
-        '400': { $ref: '#/components/responses/BadRequest' }
+        '400':
+          description: >-
+            `Test case names must be non-blank and unique`, `At most 20 test cases are allowed`,
+            `stdin exceeds 16384 bytes`, `expectedOutput exceeds 16384 bytes`, `Test case name exceeds 255 bytes`,
+            `Invalid test cases list` (un elemento nulo), texto con NUL o sustitutos UTF-16 sin pareja, o cuerpo que no es un arreglo.
+          content:
+            application/problem+json:
+              schema: { $ref: '#/components/schemas/ErrorResponse' }
         '401': { $ref: '#/components/responses/Unauthorized' }
-        '403': { $ref: '#/components/responses/Forbidden' }
+        '403':
+          description: '`Only the course teacher or an admin may manage assignments`.'
+          content:
+            application/problem+json:
+              schema: { $ref: '#/components/schemas/ErrorResponse' }
         '404': { $ref: '#/components/responses/NotFound' }
   /api/v1/assignments/{assignmentId}/rubric:
     parameters:
       - $ref: '#/components/parameters/AssignmentId'
     put:
+      operationId: replaceRubric
       tags: [Assignments]
-      summary: Reemplaza la rúbrica (máximo 10 criterios; vacío es válido)
+      summary: 'Reemplaza la rúbrica (docente del curso o ADMIN; máximo 10 criterios; vacío es válido)'
+      description: 'Reemplaza la lista completa. Los nombres son únicos sin distinguir mayúsculas ni espacios laterales.'
       requestBody:
         required: true
         content:
@@ -203,20 +352,36 @@ paths:
               items: { $ref: '#/components/schemas/Criterion' }
       responses:
         '200':
-          description: Detalle de la tarea actualizado.
+          description: 'Detalle de la asignación actualizado.'
           content:
             application/json:
               schema: { $ref: '#/components/schemas/AssignmentDetail' }
-        '400': { $ref: '#/components/responses/BadRequest' }
+        '400':
+          description: >-
+            `Criterion names must be non-blank and unique`, `Criterion maxScore must be positive`,
+            `At most 10 criteria are allowed`, `Criterion name exceeds 255 bytes`, `Criterion description exceeds 16384 bytes`,
+            `Invalid criteria list`, o cuerpo que no es un arreglo.
+          content:
+            application/problem+json:
+              schema: { $ref: '#/components/schemas/ErrorResponse' }
         '401': { $ref: '#/components/responses/Unauthorized' }
-        '403': { $ref: '#/components/responses/Forbidden' }
+        '403':
+          description: '`Only the course teacher or an admin may manage assignments`.'
+          content:
+            application/problem+json:
+              schema: { $ref: '#/components/schemas/ErrorResponse' }
         '404': { $ref: '#/components/responses/NotFound' }
   /api/v1/assignments/{assignmentId}/submissions:
+    parameters:
+      - $ref: '#/components/parameters/AssignmentId'
     post:
+      operationId: createSubmission
       tags: [Submissions]
-      summary: Registra y encola una entrega Python (varios archivos) del estudiante autenticado
-      parameters:
-        - $ref: '#/components/parameters/AssignmentId'
+      summary: 'Entrega un proyecto Python (varios archivos) y lo encola (STUDENT o ADMIN)'
+      description: >-
+        Responde 202 sin esperar la evaluación. Un estudiante solo puede tener una entrega QUEUED, RUNNING o RETRYING
+        por asignación; puede volver a entregar cuando la anterior termina en GRADED o FAILED. ADMIN no tiene ese
+        límite ni el plazo. Un docente recibe 403.
       requestBody:
         required: true
         content:
@@ -224,90 +389,145 @@ paths:
             schema: { $ref: '#/components/schemas/SubmissionRequest' }
       responses:
         '202':
-          description: Entrega aceptada y encolada.
+          description: 'Entrega aceptada y encolada.'
           content:
             application/json:
               schema: { $ref: '#/components/schemas/SubmissionAccepted' }
-        '400': { $ref: '#/components/responses/BadRequest' }
-        '401': { $ref: '#/components/responses/Unauthorized' }
-        '403': { $ref: '#/components/responses/Forbidden' }
-        '404': { $ref: '#/components/responses/NotFound' }
-        '409':
-          description: La tarea aún no tiene casos de prueba y rúbrica, o el estudiante ya tiene una entrega QUEUED, RUNNING o RETRYING para ella.
+        '400':
+          description: >-
+            Archivos inválidos: `files is required`, `A submission needs between 1 and 20 files`,
+            `Every file needs a path and a content`, `Duplicate file path: <p>`, `Invalid file path: <p>`,
+            `<p> must not contain NUL or unpaired surrogate characters`, `Files exceed 262144 bytes in total`,
+            `main.py is required and must not be blank`; o cuerpo ilegible.
           content:
             application/problem+json:
               schema: { $ref: '#/components/schemas/ErrorResponse' }
-        '503':
-          description: No se pudo publicar en la cola; la entrega queda FAILED y el estudiante puede volver a entregar.
+        '401': { $ref: '#/components/responses/Unauthorized' }
+        '403':
+          description: >-
+            `Only students or admins may submit code` (docente), o `You do not have access to this assignment`
+            (estudiante no matriculado en el curso).
+          content:
+            application/problem+json:
+              schema: { $ref: '#/components/schemas/ErrorResponse' }
+        '404': { $ref: '#/components/responses/NotFound' }
+        '409':
+          description: >-
+            `Assignment has no test cases or rubric yet`, o
+            `You already have a submission in progress for this assignment`.
           content:
             application/problem+json:
               schema: { $ref: '#/components/schemas/ErrorResponse' }
         '422':
-          description: Entrega fuera de plazo.
-          content:
-            application/json:
-              schema: { $ref: '#/components/schemas/ErrorResponse' }
-    get:
-      tags: [Submissions]
-      summary: Lista entregas de una tarea (el estudiante solo ve las suyas), más recientes primero
-      parameters:
-        - $ref: '#/components/parameters/AssignmentId'
-        - { in: query, name: page, schema: { type: integer, minimum: 0, default: 0 } }
-        - { in: query, name: size, schema: { type: integer, minimum: 1, maximum: 100, default: 20 } }
-      responses:
-        '200':
-          description: Página de entregas, sin el contenido de los archivos.
-          content:
-            application/json:
-              schema: { $ref: '#/components/schemas/SubmissionPage' }
-        '400': { $ref: '#/components/responses/BadRequest' }
-        '401': { $ref: '#/components/responses/Unauthorized' }
-        '403': { $ref: '#/components/responses/Forbidden' }
-        '404': { $ref: '#/components/responses/NotFound' }
-  /api/v1/submissions/{submissionId}/retry:
-    post:
-      tags: [Submissions]
-      summary: Reencola una entrega FAILED, QUEUED o atascada (RUNNING/RETRYING sin cambios en 15 minutos); solo el docente del curso o ADMIN
-      parameters:
-        - $ref: '#/components/parameters/SubmissionId'
-      responses:
-        '202':
-          description: Entrega reencolada (mismo cuerpo que al entregar).
-          content:
-            application/json:
-              schema: { $ref: '#/components/schemas/SubmissionAccepted' }
-        '401': { $ref: '#/components/responses/Unauthorized' }
-        '403': { $ref: '#/components/responses/Forbidden' }
-        '404': { $ref: '#/components/responses/NotFound' }
-        '409':
-          description: La entrega está GRADED, sigue en curso, o el estudiante ya tiene una entrega más nueva en curso.
+          description: '`Assignment submission deadline has passed` (solo estudiantes).'
           content:
             application/problem+json:
               schema: { $ref: '#/components/schemas/ErrorResponse' }
         '503':
-          description: No se pudo publicar en la cola; la entrega queda FAILED y se puede reintentar.
+          description: >-
+            `The evaluation queue is unavailable; please try again in a moment`. La entrega queda FAILED, así que el
+            estudiante puede volver a entregar.
+          content:
+            application/problem+json:
+              schema: { $ref: '#/components/schemas/ErrorResponse' }
+    get:
+      operationId: listSubmissions
+      tags: [Submissions]
+      summary: 'Lista las entregas de una asignación, las más recientes primero'
+      description: 'El estudiante solo ve las suyas. El docente del curso y ADMIN ven todas, con `studentName`. No incluye los archivos.'
+      parameters:
+        - in: query
+          name: page
+          description: 'Página, desde 0.'
+          schema: { type: integer, minimum: 0, default: 0 }
+        - in: query
+          name: size
+          description: 'Elementos por página.'
+          schema: { type: integer, minimum: 1, maximum: 100, default: 20 }
+      responses:
+        '200':
+          description: 'Página de entregas. Una página fuera de rango devuelve `items` vacío.'
+          content:
+            application/json:
+              schema: { $ref: '#/components/schemas/SubmissionPage' }
+        '400':
+          description: '`page must be >= 0 and size between 1 and 100`, o `page`/`size` que no son enteros.'
+          content:
+            application/problem+json:
+              schema: { $ref: '#/components/schemas/ErrorResponse' }
+        '401': { $ref: '#/components/responses/Unauthorized' }
+        '403':
+          description: '`You do not have access to this assignment`.'
+          content:
+            application/problem+json:
+              schema: { $ref: '#/components/schemas/ErrorResponse' }
+        '404': { $ref: '#/components/responses/NotFound' }
+  /api/v1/submissions/{submissionId}/retry:
+    post:
+      operationId: retrySubmission
+      tags: [Submissions]
+      summary: 'Reencola una entrega FAILED, QUEUED o atascada (solo el docente del curso o ADMIN)'
+      description: >-
+        Atascada significa RUNNING o RETRYING sin cambios en los últimos 15 minutos. Una entrega GRADED, o en
+        curso y reciente, no se reencola.
+      parameters:
+        - $ref: '#/components/parameters/SubmissionId'
+      responses:
+        '202':
+          description: 'Entrega reencolada (mismo cuerpo que al entregar).'
+          content:
+            application/json:
+              schema: { $ref: '#/components/schemas/SubmissionAccepted' }
+        '400': { $ref: '#/components/responses/BadRequest' }
+        '401': { $ref: '#/components/responses/Unauthorized' }
+        '403':
+          description: >-
+            `Only the teacher of the course or an admin may requeue a submission` (estudiante), o
+            `You do not have access to this submission` (docente de otro curso).
+          content:
+            application/problem+json:
+              schema: { $ref: '#/components/schemas/ErrorResponse' }
+        '404': { $ref: '#/components/responses/NotFound' }
+        '409':
+          description: >-
+            `Only failed, queued or stalled submissions can be requeued`, o
+            `The student already has a newer submission in progress for this assignment`.
+          content:
+            application/problem+json:
+              schema: { $ref: '#/components/schemas/ErrorResponse' }
+        '503':
+          description: >-
+            `The evaluation queue is unavailable; please try again in a moment`. La entrega queda FAILED y se puede reintentar.
           content:
             application/problem+json:
               schema: { $ref: '#/components/schemas/ErrorResponse' }
   /api/v1/submissions/{submissionId}:
     get:
+      operationId: getSubmission
       tags: [Submissions]
-      summary: Consulta una entrega si el usuario tiene permiso
+      summary: 'Estado y archivos de una entrega (el estudiante dueño, el docente del curso o ADMIN)'
+      description: 'Es el endpoint del polling. Devuelve los archivos entregados, que son los que citan las anotaciones del reporte.'
       parameters:
         - $ref: '#/components/parameters/SubmissionId'
       responses:
         '200':
-          description: Estado de la entrega.
+          description: 'Estado de la entrega.'
           content:
             application/json:
               schema: { $ref: '#/components/schemas/SubmissionView' }
+        '400': { $ref: '#/components/responses/BadRequest' }
         '401': { $ref: '#/components/responses/Unauthorized' }
-        '403': { $ref: '#/components/responses/Forbidden' }
+        '403':
+          description: '`You do not have access to this submission`.'
+          content:
+            application/problem+json:
+              schema: { $ref: '#/components/schemas/ErrorResponse' }
         '404': { $ref: '#/components/responses/NotFound' }
   /api/v1/submissions/{submissionId}/report:
     get:
+      operationId: getReport
       tags: [Submissions]
-      summary: Reporte de una entrega GRADED (el estudiante dueño, el docente del curso o ADMIN)
+      summary: 'Reporte de una entrega GRADED (el estudiante dueño, el docente del curso o ADMIN)'
       description: >
         Los docentes y ADMIN reciben todos los casos completos. El estudiante recibe los casos ocultos
         solo con name, hidden y passed (los demás campos están ausentes, no son null), para que no pueda
@@ -317,15 +537,26 @@ paths:
         - $ref: '#/components/parameters/SubmissionId'
       responses:
         '200':
-          description: Reporte.
+          description: 'Reporte.'
           content:
             application/json:
               schema: { $ref: '#/components/schemas/ReportView' }
+        '400': { $ref: '#/components/responses/BadRequest' }
         '401': { $ref: '#/components/responses/Unauthorized' }
-        '403': { $ref: '#/components/responses/Forbidden' }
-        '404': { $ref: '#/components/responses/NotFound' }
+        '403':
+          description: '`You do not have access to this submission`.'
+          content:
+            application/problem+json:
+              schema: { $ref: '#/components/schemas/ErrorResponse' }
+        '404':
+          description: '`Submission not found`, o `Report not found` (GRADED sin reporte; no debería ocurrir).'
+          content:
+            application/problem+json:
+              schema: { $ref: '#/components/schemas/ErrorResponse' }
         '409':
-          description: La entrega aún no está calificada, o su evaluación falló y no tiene reporte (el mensaje de detail lo distingue).
+          description: >-
+            `Submission is not graded yet` (QUEUED, RUNNING o RETRYING), o
+            `Evaluation of this submission failed, so there is no report` (FAILED).
           content:
             application/problem+json:
               schema: { $ref: '#/components/schemas/ErrorResponse' }
@@ -353,29 +584,18 @@ components:
       schema: { type: string, format: uuid }
   responses:
     BadRequest:
-      description: Solicitud inválida.
+      description: 'Validación de campos (`campo: mensaje`, unidos con `; `), cuerpo ilegible (`Failed to read request`) o UUID mal formado (`Failed to convert ''<param>'' with value: ''<v>''`).'
       content:
         application/problem+json:
           schema: { $ref: '#/components/schemas/ErrorResponse' }
     Unauthorized:
-      description: Falta un JWT válido.
+      description: 'Falta el token, está mal formado, expiró o su firma no es válida. Cuerpo `{status, detail}` con `Authentication required`.'
       content:
         application/problem+json:
           schema: { $ref: '#/components/schemas/ErrorResponse' }
-          example: { error: Authentication required }
-    Forbidden:
-      description: El rol o la pertenencia al recurso no permite la operación.
-      content:
-        application/problem+json:
-          schema: { $ref: '#/components/schemas/ErrorResponse' }
-          example: { error: Access denied }
+          example: { status: 401, detail: Authentication required }
     NotFound:
-      description: Recurso inexistente.
-      content:
-        application/problem+json:
-          schema: { $ref: '#/components/schemas/ErrorResponse' }
-    Conflict:
-      description: Recurso duplicado o matrícula existente.
+      description: 'El recurso no existe (`Course not found`, `Assignment not found`, `Submission not found`).'
       content:
         application/problem+json:
           schema: { $ref: '#/components/schemas/ErrorResponse' }
@@ -384,11 +604,11 @@ components:
       type: object
       required: [email, password, fullName, role]
       properties:
-        email: { type: string, format: email }
+        email: { type: string, format: email, description: 'Sin espacios laterales; se guarda en minúsculas.' }
         password: { type: string, minLength: 8, maxLength: 72, format: password }
-        fullName: { type: string, minLength: 1 }
+        fullName: { type: string, minLength: 1, maxLength: 255, description: 'No puede ser solo espacios.' }
         role: { type: string, enum: [STUDENT, TEACHER] }
-        teacherCode: { type: string, description: Obligatorio si role es TEACHER. }
+        teacherCode: { type: string, description: 'Obligatorio si role es TEACHER.' }
     LoginRequest:
       type: object
       required: [email, password]
@@ -399,39 +619,52 @@ components:
       type: object
       required: [accessToken, tokenType, expiresIn, user]
       properties:
-        accessToken: { type: string }
-        tokenType: { type: string, example: Bearer }
-        expiresIn: { type: integer, format: int64 }
+        accessToken: { type: string, description: 'JWT. Va en `Authorization Bearer`.' }
+        tokenType: { type: string, enum: [Bearer] }
+        expiresIn: { type: integer, format: int64, description: 'Vigencia del token en MILISEGUNDOS (86400000 = 24 h por defecto).' }
         user: { $ref: '#/components/schemas/User' }
     User:
       type: object
+      required: [id, email, fullName, role]
       properties:
         id: { type: string, format: uuid }
         email: { type: string, format: email }
         fullName: { type: string }
-        role: { type: string, enum: [ADMIN, TEACHER, STUDENT] }
+        role: { $ref: '#/components/schemas/Role' }
+    Me:
+      type: object
+      required: [id, email, role]
+      properties:
+        id: { type: string, format: uuid }
+        email: { type: string, format: email }
+        role: { $ref: '#/components/schemas/Role' }
+    Role:
+      type: string
+      enum: [ADMIN, TEACHER, STUDENT]
     CourseRequest:
       type: object
       required: [name]
       properties:
-        name: { type: string }
+        name: { type: string, maxLength: 255, description: 'No puede ser solo espacios; se guarda sin espacios laterales.' }
         description: { type: string }
     Course:
       type: object
+      required: [id, name, description, inviteCode, teacherId, createdAt]
       properties:
         id: { type: string, format: uuid }
         name: { type: string }
         description: { type: string }
-        inviteCode: { type: string, minLength: 6, maxLength: 8 }
+        inviteCode: { type: string, minLength: 8, maxLength: 8, description: 'Ocho caracteres de A-Z (sin I ni O) y 2-9. Lo ven el docente y los estudiantes matriculados.' }
         teacherId: { type: string, format: uuid }
         createdAt: { type: string, format: date-time }
     JoinRequest:
       type: object
       required: [inviteCode]
       properties:
-        inviteCode: { type: string, minLength: 6, maxLength: 8 }
+        inviteCode: { type: string, minLength: 1, description: 'Se acepta en minúsculas y con espacios laterales.' }
     Enrollment:
       type: object
+      required: [id, courseId, studentId, enrolledAt]
       properties:
         id: { type: string, format: uuid }
         courseId: { type: string, format: uuid }
@@ -441,52 +674,54 @@ components:
       type: object
       required: [title]
       properties:
-        title: { type: string }
-        description: { type: string }
+        title: { type: string, maxLength: 255, description: 'No puede ser solo espacios.' }
+        description: { type: string, description: 'Enunciado. Texto plano.' }
         language: { type: string, default: PYTHON, enum: [PYTHON] }
-        dueDate: { type: string, format: date-time, nullable: true }
-        testsWeight: { type: integer, minimum: 0, maximum: 100, default: 70, description: Peso de las pruebas en la nota final. }
+        dueDate: { type: string, format: date-time, nullable: true, description: 'Instante ISO 8601 con zona (por ejemplo 2027-01-31T23:59:00Z). Sin fecha, no hay plazo.' }
+        testsWeight: { type: integer, minimum: 0, maximum: 100, default: 70, description: 'Porcentaje de la nota que aportan las pruebas; el resto lo aporta la rúbrica.' }
     TestCase:
       type: object
       required: [name]
       properties:
-        name: { type: string, description: No vacío y único en la tarea. }
-        stdin: { type: string, maxLength: 16384, default: '' }
-        expectedOutput: { type: string, maxLength: 16384, default: '' }
-        hidden: { type: boolean, default: false }
+        name: { type: string, description: 'No vacío, único en la asignación y de hasta 255 bytes UTF-8.' }
+        stdin: { type: string, default: '', description: 'Hasta 16384 bytes UTF-8.' }
+        expectedOutput: { type: string, default: '', description: 'Hasta 16384 bytes UTF-8. Se compara con la salida sin contar espacios finales de cada línea ni líneas vacías finales.' }
+        hidden: { type: boolean, default: false, description: 'Si es true, el estudiante solo ve nombre y si pasó.' }
     Criterion:
       type: object
       required: [name, maxScore]
       properties:
-        name: { type: string, description: Único sin distinguir mayúsculas ni espacios laterales. }
-        description: { type: string, default: '' }
-        maxScore: { type: integer, minimum: 1 }
+        name: { type: string, description: 'Único sin distinguir mayúsculas ni espacios laterales; hasta 255 bytes UTF-8.' }
+        description: { type: string, default: '', description: 'Hasta 16384 bytes UTF-8.' }
+        maxScore: { type: integer, minimum: 1, description: 'Entero; un decimal da 400.' }
+    Assignment:
+      type: object
+      required: [id, title, description, language, createdAt, testsWeight, ready]
+      properties:
+        id: { type: string, format: uuid }
+        courseId: { type: string, format: uuid, nullable: true, description: 'Solo es null en la asignación demo histórica, que no pertenece a ningún curso.' }
+        title: { type: string }
+        description: { type: string }
+        language: { type: string, enum: [PYTHON] }
+        dueDate: { type: string, format: date-time, nullable: true }
+        createdAt: { type: string, format: date-time }
+        testsWeight: { type: integer, minimum: 0, maximum: 100 }
+        ready: { type: boolean, description: 'Verdadero si tiene al menos un caso de prueba y un criterio de rúbrica; solo entonces acepta entregas.' }
     AssignmentDetail:
       allOf:
         - $ref: '#/components/schemas/Assignment'
         - type: object
+          required: [testCases, rubric]
           properties:
             testCases:
               type: array
               maxItems: 20
               items: { $ref: '#/components/schemas/TestCase' }
-              description: Los estudiantes solo reciben los casos no ocultos.
+              description: 'Los estudiantes solo reciben los casos no ocultos.'
             rubric:
               type: array
               maxItems: 10
               items: { $ref: '#/components/schemas/Criterion' }
-    Assignment:
-      type: object
-      properties:
-        id: { type: string, format: uuid }
-        courseId: { type: string, format: uuid, nullable: true }
-        title: { type: string }
-        description: { type: string }
-        language: { type: string, example: PYTHON }
-        dueDate: { type: string, format: date-time, nullable: true }
-        createdAt: { type: string, format: date-time }
-        testsWeight: { type: integer, minimum: 0, maximum: 100 }
-        ready: { type: boolean, description: Verdadero si tiene casos de prueba y rúbrica. }
     SubmissionRequest:
       type: object
       required: [files]
@@ -510,28 +745,57 @@ components:
               content: { type: string }
     SubmissionAccepted:
       type: object
+      required: [submissionId, status]
       properties:
         submissionId: { type: string, format: uuid }
         status: { type: string, enum: [QUEUED] }
+    SubmissionStatus:
+      type: string
+      enum: [QUEUED, RUNNING, RETRYING, GRADED, FAILED]
+      description: 'QUEUED, RUNNING y RETRYING están en curso; GRADED y FAILED son finales (FAILED se puede reencolar).'
     SubmissionView:
       type: object
+      required: [submissionId, status, files, createdAt, updatedAt]
       properties:
         submissionId: { type: string, format: uuid }
-        status: { type: string, enum: [QUEUED, RUNNING, RETRYING, GRADED, FAILED] }
+        status: { $ref: '#/components/schemas/SubmissionStatus' }
         files:
           type: object
-          description: Contenido por ruta.
+          description: 'Contenido por ruta, tal como se entregó. El orden de las claves no está garantizado.'
           additionalProperties: { type: string }
         createdAt: { type: string, format: date-time }
         updatedAt: { type: string, format: date-time }
+    SubmissionItem:
+      type: object
+      required: [submissionId, status, createdAt, updatedAt]
+      properties:
+        submissionId: { type: string, format: uuid }
+        studentId: { type: string, format: uuid, nullable: true }
+        studentName: { type: string, nullable: true, description: 'Solo para docentes y administradores; null para estudiantes.' }
+        status: { $ref: '#/components/schemas/SubmissionStatus' }
+        finalScore: { type: number, format: double, minimum: 0, maximum: 5, nullable: true, description: 'Nota final con dos decimales; null mientras la entrega no está GRADED.' }
+        createdAt: { type: string, format: date-time }
+        updatedAt: { type: string, format: date-time }
+    SubmissionPage:
+      type: object
+      required: [items, page, size, total]
+      properties:
+        items:
+          type: array
+          items: { $ref: '#/components/schemas/SubmissionItem' }
+        page: { type: integer, description: 'Página pedida, desde 0.' }
+        size: { type: integer, description: 'Tamaño pedido.' }
+        total: { type: integer, format: int64, description: 'Total de entregas visibles, no solo de esta página.' }
     ReportView:
       type: object
+      required: [submissionId, status, finalScore, tests, rubric, annotations, model]
       properties:
         submissionId: { type: string, format: uuid }
         status: { type: string, enum: [GRADED] }
-        finalScore: { type: number, format: double, minimum: 0, maximum: 5, multipleOf: 0.01 }
+        finalScore: { type: number, format: double, minimum: 0, maximum: 5, description: 'Nota de 0 a 5 con dos decimales: 5 x (testsWeight/100 x casos pasados/total + (1 - testsWeight/100) x suma de puntajes/suma de máximos).' }
         tests:
           type: object
+          required: [passed, total, cases]
           properties:
             passed: { type: integer }
             total: { type: integer }
@@ -540,65 +804,51 @@ components:
               items: { $ref: '#/components/schemas/ReportCase' }
         rubric:
           type: array
-          items:
-            type: object
-            properties:
-              criterion: { type: string }
-              score: { type: number }
-              max: { type: integer }
-              comment: { type: string }
+          items: { $ref: '#/components/schemas/RubricScore' }
         annotations:
           type: array
-          items:
-            type: object
-            properties:
-              file: { type: string }
-              line: { type: integer }
-              category: { type: string }
-              snippet: { type: string }
-              suggestion: { type: string }
-        model: { type: string }
+          maxItems: 10
+          items: { $ref: '#/components/schemas/Annotation' }
+        model: { type: string, description: 'Modelo de IA que revisó la entrega.' }
     ReportCase:
       type: object
-      description: Un caso oculto visto por un estudiante trae solo name, hidden y passed; los demás campos faltan.
+      description: 'Un caso oculto visto por un estudiante trae solo name, hidden y passed; los demás campos faltan.'
       required: [name, hidden, passed]
       properties:
         name: { type: string }
         hidden: { type: boolean }
         passed: { type: boolean }
-        timedOut: { type: boolean }
-        exitCode: { type: integer }
+        timedOut: { type: boolean, description: 'El programa superó los 5 s del caso.' }
+        exitCode: { type: integer, description: 'Código de salida del programa; distinto de 0 si lanzó una excepción.' }
         stdin: { type: string }
         expectedOutput: { type: string }
-        stdout: { type: string }
-        stderr: { type: string }
+        stdout: { type: string, description: 'Texto del estudiante. Hasta 16 KB; nunca lo insertes como HTML.' }
+        stderr: { type: string, description: 'Texto del estudiante. Hasta 4 KB; nunca lo insertes como HTML.' }
         durationMs: { type: integer, format: int64 }
-    SubmissionItem:
+    RubricScore:
       type: object
+      required: [criterion, score, max, comment]
       properties:
-        submissionId: { type: string, format: uuid }
-        studentId: { type: string, format: uuid, nullable: true }
-        studentName: { type: string, nullable: true, description: Solo para profesores y administradores. }
-        status: { type: string, enum: [QUEUED, RUNNING, RETRYING, GRADED, FAILED] }
-        finalScore: { type: number, format: double, minimum: 0, maximum: 5, multipleOf: 0.01, nullable: true, description: Nota final con dos decimales; null mientras la entrega no está GRADED. }
-        createdAt: { type: string, format: date-time }
-        updatedAt: { type: string, format: date-time }
-    SubmissionPage:
+        criterion: { type: string, description: 'Nombre exacto de un criterio de la rúbrica.' }
+        score: { type: number, minimum: 0, description: 'Entre 0 y max; puede tener decimales.' }
+        max: { type: integer }
+        comment: { type: string, description: 'Texto de la IA, en español. Nunca lo insertes como HTML.' }
+    Annotation:
       type: object
+      required: [file, line, category, snippet, suggestion]
       properties:
-        items:
-          type: array
-          items: { $ref: '#/components/schemas/SubmissionItem' }
-        page: { type: integer }
-        size: { type: integer }
-        total: { type: integer, format: int64 }
+        file: { type: string, description: 'Ruta de un archivo entregado, la misma clave que en `files` de la entrega.' }
+        line: { type: integer, minimum: 1, description: 'Línea en ese archivo, contada desde 1.' }
+        category: { type: string, enum: [PERFORMANCE, STYLE, LOGIC_ERROR, SECURITY] }
+        snippet: { type: string, description: 'Texto de esa línea.' }
+        suggestion: { type: string, description: 'Texto de la IA, en español. Nunca lo insertes como HTML.' }
     ErrorResponse:
       type: object
-      description: RFC 9457 problem details.
+      description: 'RFC 9457 problem details. `detail` está en inglés.'
       required: [status, detail]
       properties:
-        status: { type: integer }
+        type: { type: string, example: 'about:blank' }
+        title: { type: string, example: Conflict }
+        status: { type: integer, example: 409 }
         detail: { type: string }
-        title: { type: string }
-        type: { type: string }
-        instance: { type: string }
+        instance: { type: string, description: 'Ruta de la petición.' }

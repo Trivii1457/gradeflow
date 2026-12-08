@@ -27,7 +27,7 @@ public class AuthController {
     public record AuthRequest(@Email @NotBlank String email, @NotBlank String password) { }
 
     public record RegisterRequest(@Email @NotBlank String email, @NotBlank @Size(min = 8, max = 72) String password,
-                                  @NotBlank String fullName, @NotNull UserRole role, String teacherCode) { }
+                                  @NotBlank @Size(max = 255) String fullName, @NotNull UserRole role, String teacherCode) { }
 
     public record AuthResponse(String accessToken, String tokenType, long expiresIn,
                                AuthService.UserView user) { }

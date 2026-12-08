@@ -1,0 +1,12 @@
+.env
+.env.*
+.git
+.github
+.gradle
+.idea
+.superpowers
+**/build
+build
+docs
+img
+graphify-out

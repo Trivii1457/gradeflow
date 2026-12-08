@@ -8,9 +8,12 @@ import java.net.URI;
 import java.net.http.HttpClient;
 import java.net.http.HttpRequest;
 import java.net.http.HttpResponse;
+import java.time.Duration;
+import java.util.ArrayList;
 import java.util.List;
 import java.util.Map;
 import java.util.Set;
+import java.util.concurrent.ConcurrentHashMap;
 import org.junit.jupiter.api.AfterAll;
 import org.junit.jupiter.api.condition.EnabledIfEnvironmentVariable;
 
@@ -19,51 +22,53 @@ import org.junit.jupiter.api.condition.EnabledIfEnvironmentVariable;
 @EnabledIfEnvironmentVariable(named = "RAILWAY_ENVIRONMENT_ID", matches = ".+")
 class RailwayLiveSandboxTest extends AbstractSandboxExecutorTest {
 
+    /** Ids of the VMs this class created; VMs of other users are never looked at. */
+    private static final Set<String> CREATED = ConcurrentHashMap.newKeySet();
+    private static final ObjectMapper JSON = new ObjectMapper();
+    private static final HttpClient HTTP = HttpClient.newHttpClient();
+
     @Override
     SandboxExecutor create(SandboxProperties props) {
         props.setRailwayToken(System.getenv("RAILWAY_SANDBOX_TOKEN"));
         props.setRailwayEnvironmentId(System.getenv("RAILWAY_ENVIRONMENT_ID"));
-        RailwaySandboxExecutor e = new RailwaySandboxExecutor(props);
-        TRACKED.add(e); // its created ids are the only VMs we judge; others' are ignored
-        return e;
+        return new RailwaySandboxExecutor(props) {
+            @Override
+            void onCreated(String id) {
+                CREATED.add(id);
+            }
+        };
     }
 
-    private static final List<RailwaySandboxExecutor> TRACKED = new java.util.concurrent.CopyOnWriteArrayList<>();
-
     @AfterAll
-    static void noSandboxOfOursIsLeftAlive() throws Exception {
-        Set<String> created = new java.util.HashSet<>();
-        TRACKED.forEach(e -> created.addAll(e.created));
+    static void everySandboxOfOursIsDestroyed() throws Exception {
+        assertThat(CREATED).as("no sandbox was recorded, the leak check would prove nothing").isNotEmpty();
         long deadline = System.nanoTime() + 30_000_000_000L;
-        List<String> alive;
+        List<String> notDestroyed;
         do {
-            alive = aliveAmong(created);
-            if (alive.isEmpty()) {
+            notDestroyed = new ArrayList<>();
+            for (String id : CREATED) {
+                if (!"DESTROYED".equals(status(id))) {
+                    notDestroyed.add(id);
+                }
+            }
+            if (notDestroyed.isEmpty()) {
                 return;
             }
             Thread.sleep(2000);
         } while (System.nanoTime() < deadline);
-        assertThat(alive).as("sandboxes created by this test and not destroyed").isEmpty();
+        assertThat(notDestroyed).as("sandboxes created by this test and not DESTROYED after 30 s").isEmpty();
     }
 
-    private static List<String> aliveAmong(Set<String> ids) throws Exception {
-        String query = "query($e: String!) { sandboxes(environmentId: $e, first: 50) { edges { node { id status } } } }";
-        ObjectMapper json = new ObjectMapper();
-        String body = json.writeValueAsString(Map.of("query", query,
-                "variables", Map.of("e", System.getenv("RAILWAY_ENVIRONMENT_ID"))));
-        HttpResponse<String> res = HttpClient.newHttpClient().send(
-                HttpRequest.newBuilder(URI.create(RailwaySandboxExecutor.GRAPHQL))
-                        .header("Project-Access-Token", System.getenv("RAILWAY_SANDBOX_TOKEN"))
-                        .header("Content-Type", "application/json")
-                        .POST(HttpRequest.BodyPublishers.ofString(body)).build(),
-                HttpResponse.BodyHandlers.ofString());
-        List<String> alive = new java.util.ArrayList<>();
-        for (JsonNode edge : json.readTree(res.body()).at("/data/sandboxes/edges")) {
-            JsonNode n = edge.get("node");
-            if (ids.contains(n.get("id").asText()) && !n.get("status").asText().equals("DESTROYED")) {
-                alive.add(n.get("id").asText());
-            }
-        }
-        return alive;
+    private static String status(String id) throws Exception {
+        String body = JSON.writeValueAsString(Map.of(
+                "query", "query($e: String!, $i: String!) { sandbox(environmentId: $e, id: $i) { id status } }",
+                "variables", Map.of("e", System.getenv("RAILWAY_ENVIRONMENT_ID"), "i", id)));
+        HttpResponse<String> res = HTTP.send(HttpRequest.newBuilder(URI.create(RailwaySandboxExecutor.GRAPHQL))
+                .timeout(Duration.ofSeconds(15))
+                .header("Project-Access-Token", System.getenv("RAILWAY_SANDBOX_TOKEN"))
+                .header("Content-Type", "application/json")
+                .POST(HttpRequest.BodyPublishers.ofString(body)).build(), HttpResponse.BodyHandlers.ofString());
+        JsonNode node = JSON.readTree(res.body());
+        return node.at("/data/sandbox/status").asText("unknown");
     }
 }
