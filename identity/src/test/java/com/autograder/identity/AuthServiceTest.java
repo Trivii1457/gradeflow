@@ -56,9 +56,12 @@ class AuthServiceTest {
 
     @Test
     void blankConfiguredCodeBlocksTeachers() {
-        AuthService blank = new AuthService(users, encoder, tokens, "");
-        assertThatThrownBy(() -> blank.register("t@example.com", "password1", "T", UserRole.TEACHER, ""))
-                .isInstanceOf(BusinessException.class);
+        for (String configured : new String[] {"", "   "}) {
+            AuthService blank = new AuthService(users, encoder, tokens, configured);
+            assertThatThrownBy(() -> blank.register("t@example.com", "password1", "T", UserRole.TEACHER, configured))
+                    .isInstanceOf(BusinessException.class)
+                    .satisfies(error -> org.assertj.core.api.Assertions.assertThat(((BusinessException) error).getStatus()).isEqualTo(403));
+        }
     }
 
     @Test

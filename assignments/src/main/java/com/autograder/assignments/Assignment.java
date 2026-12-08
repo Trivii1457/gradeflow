@@ -3,9 +3,15 @@ package com.autograder.assignments;
 import jakarta.persistence.Column;
 import jakarta.persistence.Entity;
 import jakarta.persistence.Id;
+import com.autograder.shared.contracts.Criterion;
+import com.autograder.shared.contracts.TestCase;
 import jakarta.persistence.Table;
 import java.time.Instant;
+import java.util.ArrayList;
+import java.util.List;
 import java.util.UUID;
+import org.hibernate.annotations.JdbcTypeCode;
+import org.hibernate.type.SqlTypes;
 
 @Entity
 @Table(name = "assignments")
@@ -31,6 +37,17 @@ public class Assignment {
 
     @Column(name = "created_at", nullable = false)
     private Instant createdAt;
+
+    @JdbcTypeCode(SqlTypes.JSON)
+    @Column(name = "test_cases", nullable = false)
+    private List<TestCase> testCases = new ArrayList<>();
+
+    @JdbcTypeCode(SqlTypes.JSON)
+    @Column(nullable = false)
+    private List<Criterion> rubric = new ArrayList<>();
+
+    @Column(name = "tests_weight", nullable = false)
+    private int testsWeight = 70;
 
     protected Assignment() {
     }
@@ -80,5 +97,33 @@ public class Assignment {
 
     public Instant getCreatedAt() {
         return createdAt;
+    }
+
+    public List<TestCase> getTestCases() {
+        return testCases;
+    }
+
+    public List<Criterion> getRubric() {
+        return rubric;
+    }
+
+    public int getTestsWeight() {
+        return testsWeight;
+    }
+
+    public boolean isReady() {
+        return !testCases.isEmpty() && !rubric.isEmpty();
+    }
+
+    void setTestCases(List<TestCase> testCases) {
+        this.testCases = new ArrayList<>(testCases);
+    }
+
+    void setRubric(List<Criterion> rubric) {
+        this.rubric = new ArrayList<>(rubric);
+    }
+
+    void setTestsWeight(int testsWeight) {
+        this.testsWeight = testsWeight;
     }
 }

@@ -122,11 +122,15 @@ class SubmissionApiIntegrationTest {
 
     @Test
     void meReturnsTokenIdentity() {
-        String token = register("me@example.com", "Me", "STUDENT");
+        ResponseEntity<Map> registered = rest.postForEntity("/api/v1/auth/register",
+                Map.of("email", "me@example.com", "password", "Password123!", "fullName", "Me", "role", "STUDENT"),
+                Map.class);
+        String token = (String) registered.getBody().get("accessToken");
+        String id = (String) ((Map) registered.getBody().get("user")).get("id");
         ResponseEntity<Map> response = rest.exchange("/api/v1/me", HttpMethod.GET, entity(token, null), Map.class);
         assertThat(response.getStatusCode()).isEqualTo(HttpStatus.OK);
         assertThat(response.getBody()).containsEntry("email", "me@example.com").containsEntry("role", "STUDENT")
-                .containsKey("id").hasSize(3);
+                .containsEntry("id", id).hasSize(3);
     }
 
     @Test
@@ -136,7 +140,9 @@ class SubmissionApiIntegrationTest {
 
     @Test
     void unknownOriginFailsPreflight() {
-        assertThat(preflight("https://evil.example").getStatusCode()).isEqualTo(HttpStatus.FORBIDDEN);
+        ResponseEntity<String> response = preflight("https://evil.example");
+        assertThat(response.getStatusCode()).isEqualTo(HttpStatus.FORBIDDEN);
+        assertThat(response.getHeaders().getAccessControlAllowOrigin()).isNull();
     }
 
     private ResponseEntity<String> preflight(String origin) {
@@ -154,10 +160,52 @@ class SubmissionApiIntegrationTest {
         return (String) response.getBody().get("accessToken");
     }
 
-    private HttpEntity<Map<String, Object>> entity(String token, Map<String, Object> body) {
+    private HttpEntity<Object> entity(String token, Object body) {
         HttpHeaders headers = new HttpHeaders();
         headers.setBearerAuth(token);
         headers.setContentType(org.springframework.http.MediaType.APPLICATION_JSON);
         return new HttpEntity<>(body, headers);
+    }
+
+    @Test
+    void studentSeesOnlyVisibleTestCases() {
+        String[] ctx = courseWithTestCases();
+        ResponseEntity<Map> r = rest.exchange("/api/v1/assignments/" + ctx[2], HttpMethod.GET,
+                entity(ctx[1], null), Map.class);
+        assertThat(r.getStatusCode()).isEqualTo(HttpStatus.OK);
+        assertThat((java.util.List<?>) r.getBody().get("testCases")).hasSize(1);
+        assertThat((java.util.List<?>) r.getBody().get("rubric")).hasSize(1);
+        assertThat(r.getBody().get("ready")).isEqualTo(true);
+    }
+
+    @Test
+    void teacherSeesAllTestCases() {
+        String[] ctx = courseWithTestCases();
+        ResponseEntity<Map> r = rest.exchange("/api/v1/assignments/" + ctx[2], HttpMethod.GET,
+                entity(ctx[0], null), Map.class);
+        assertThat((java.util.List<?>) r.getBody().get("testCases")).hasSize(2);
+        assertThat(r.getBody().get("testsWeight")).isEqualTo(70);
+    }
+
+    /** Returns teacherToken, studentToken, assignmentId. */
+    private String[] courseWithTestCases() {
+        String n = java.util.UUID.randomUUID().toString().substring(0, 8);
+        String teacher = register("t" + n + "@example.com", "Teacher", "TEACHER");
+        String student = register("s" + n + "@example.com", "Student", "STUDENT");
+        Map course = rest.exchange("/api/v1/courses", HttpMethod.POST,
+                entity(teacher, Map.of("name", "C")), Map.class).getBody();
+        rest.exchange("/api/v1/courses/join", HttpMethod.POST,
+                entity(student, Map.of("inviteCode", course.get("inviteCode"))), Map.class);
+        Map a = rest.exchange("/api/v1/courses/" + course.get("id") + "/assignments", HttpMethod.POST,
+                entity(teacher, Map.of("title", "A")), Map.class).getBody();
+        String url = "/api/v1/assignments/" + a.get("id");
+        assertThat(rest.exchange(url + "/test-cases", HttpMethod.PUT, entity(teacher, java.util.List.of(
+                Map.of("name", "visible", "stdin", "1", "expectedOutput", "1", "hidden", false),
+                Map.of("name", "secret", "stdin", "2", "expectedOutput", "2", "hidden", true))),
+                Map.class).getStatusCode()).isEqualTo(HttpStatus.OK);
+        assertThat(rest.exchange(url + "/rubric", HttpMethod.PUT, entity(teacher, java.util.List.of(
+                Map.of("name", "Style", "description", "d", "maxScore", 5))),
+                Map.class).getStatusCode()).isEqualTo(HttpStatus.OK);
+        return new String[] {teacher, student, (String) a.get("id")};
     }
 }

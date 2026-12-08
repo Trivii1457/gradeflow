@@ -25,7 +25,7 @@ public class AuthService {
 
     public AuthService(UserRepository users, PasswordEncoder passwordEncoder, JwtTokenService tokens,
                        @Value("${security.teacher-signup-code}") String teacherSignupCode) {
-        this.teacherSignupCode = teacherSignupCode.getBytes(StandardCharsets.UTF_8);
+        this.teacherSignupCode = teacherSignupCode.isBlank() ? new byte[0] : teacherSignupCode.getBytes(StandardCharsets.UTF_8);
         this.users = users;
         this.passwordEncoder = passwordEncoder;
         this.tokens = tokens;

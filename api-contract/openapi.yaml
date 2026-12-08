@@ -2,7 +2,10 @@ openapi: 3.0.3
 info:
   title: GradeFlow API
   version: 0.2.0
-  description: Fase 2 - identidad, cursos, matrículas y submissions protegidas.
+  description: >-
+    Fase 2 - identidad, cursos, matrículas y submissions protegidas.
+    Excepción: una petición CORS de un origen no permitido recibe 403 en texto plano
+    (no problem+json) y sin cabecera Access-Control-Allow-Origin; el navegador no expone ese cuerpo a la página.
 servers:
   - url: http://localhost:8080
     description: Desarrollo local
@@ -142,6 +145,69 @@ paths:
               schema:
                 type: array
                 items: { $ref: '#/components/schemas/Assignment' }
+        '401': { $ref: '#/components/responses/Unauthorized' }
+        '403': { $ref: '#/components/responses/Forbidden' }
+        '404': { $ref: '#/components/responses/NotFound' }
+  /api/v1/assignments/{assignmentId}:
+    parameters:
+      - $ref: '#/components/parameters/AssignmentId'
+    get:
+      tags: [Assignments]
+      summary: Detalle de tarea con casos de prueba y rúbrica
+      responses:
+        '200':
+          description: Detalle de la tarea.
+          content:
+            application/json:
+              schema: { $ref: '#/components/schemas/AssignmentDetail' }
+        '401': { $ref: '#/components/responses/Unauthorized' }
+        '403': { $ref: '#/components/responses/Forbidden' }
+        '404': { $ref: '#/components/responses/NotFound' }
+  /api/v1/assignments/{assignmentId}/test-cases:
+    parameters:
+      - $ref: '#/components/parameters/AssignmentId'
+    put:
+      tags: [Assignments]
+      summary: Reemplaza todos los casos de prueba (máximo 20; vacío es válido)
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              type: array
+              maxItems: 20
+              items: { $ref: '#/components/schemas/TestCase' }
+      responses:
+        '200':
+          description: Detalle de la tarea actualizado.
+          content:
+            application/json:
+              schema: { $ref: '#/components/schemas/AssignmentDetail' }
+        '400': { $ref: '#/components/responses/BadRequest' }
+        '401': { $ref: '#/components/responses/Unauthorized' }
+        '403': { $ref: '#/components/responses/Forbidden' }
+        '404': { $ref: '#/components/responses/NotFound' }
+  /api/v1/assignments/{assignmentId}/rubric:
+    parameters:
+      - $ref: '#/components/parameters/AssignmentId'
+    put:
+      tags: [Assignments]
+      summary: Reemplaza la rúbrica (máximo 10 criterios; vacío es válido)
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              type: array
+              maxItems: 10
+              items: { $ref: '#/components/schemas/Criterion' }
+      responses:
+        '200':
+          description: Detalle de la tarea actualizado.
+          content:
+            application/json:
+              schema: { $ref: '#/components/schemas/AssignmentDetail' }
+        '400': { $ref: '#/components/responses/BadRequest' }
         '401': { $ref: '#/components/responses/Unauthorized' }
         '403': { $ref: '#/components/responses/Forbidden' }
         '404': { $ref: '#/components/responses/NotFound' }
@@ -302,6 +368,36 @@ components:
         description: { type: string }
         language: { type: string, default: PYTHON, enum: [PYTHON] }
         dueDate: { type: string, format: date-time, nullable: true }
+        testsWeight: { type: integer, minimum: 0, maximum: 100, default: 70, description: Peso de las pruebas en la nota final. }
+    TestCase:
+      type: object
+      required: [name]
+      properties:
+        name: { type: string, description: No vacío y único en la tarea. }
+        stdin: { type: string, maxLength: 16384, default: '' }
+        expectedOutput: { type: string, maxLength: 16384, default: '' }
+        hidden: { type: boolean, default: false }
+    Criterion:
+      type: object
+      required: [name, maxScore]
+      properties:
+        name: { type: string, description: Único sin distinguir mayúsculas ni espacios laterales. }
+        description: { type: string, default: '' }
+        maxScore: { type: integer, minimum: 1 }
+    AssignmentDetail:
+      allOf:
+        - $ref: '#/components/schemas/Assignment'
+        - type: object
+          properties:
+            testCases:
+              type: array
+              maxItems: 20
+              items: { $ref: '#/components/schemas/TestCase' }
+              description: Los estudiantes solo reciben los casos no ocultos.
+            rubric:
+              type: array
+              maxItems: 10
+              items: { $ref: '#/components/schemas/Criterion' }
     Assignment:
       type: object
       properties:
@@ -312,6 +408,8 @@ components:
         language: { type: string, example: PYTHON }
         dueDate: { type: string, format: date-time, nullable: true }
         createdAt: { type: string, format: date-time }
+        testsWeight: { type: integer, minimum: 0, maximum: 100 }
+        ready: { type: boolean, description: Verdadero si tiene casos de prueba y rúbrica. }
     SubmissionRequest:
       type: object
       required: [sourceCode]
