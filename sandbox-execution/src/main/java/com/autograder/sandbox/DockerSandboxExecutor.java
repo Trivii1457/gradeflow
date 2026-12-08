@@ -5,61 +5,101 @@ import java.io.InputStream;
 import java.io.OutputStream;
 import java.io.UncheckedIOException;
 import java.nio.charset.StandardCharsets;
+import java.util.ArrayList;
 import java.util.List;
+import java.util.Map;
 import java.util.UUID;
 import java.util.concurrent.CompletableFuture;
+import java.util.concurrent.Executor;
+import java.util.concurrent.ExecutionException;
 import java.util.concurrent.TimeUnit;
+import java.util.concurrent.TimeoutException;
+import org.springframework.boot.autoconfigure.condition.ConditionalOnProperty;
+import org.springframework.boot.autoconfigure.condition.ConditionalOnProperty;
 import org.springframework.stereotype.Component;
 
 /**
- * Compiles student Python in a throwaway Docker container: no network, non-root user, time limit,
- * captured output. The source is piped in on stdin and checked with the {@code compile()} builtin
- * (equivalent compile check to {@code python -m py_compile}), so nothing touches the filesystem and
- * the behaviour is identical on every host platform.
+ * Runs student Python in one throwaway Docker container per submission: no network, non-root user,
+ * resource limits. The project and all inputs go in as JSON on stdin; {@code runner.py} executes each
+ * case and answers with one JSON on stdout.
  */
 @Component
+@ConditionalOnProperty(name = "sandbox.provider", havingValue = "docker", matchIfMissing = true)
 public class DockerSandboxExecutor implements SandboxExecutor {
 
-    // Compile AND run the student code so its stdout/stderr (print, loops) is captured. A syntax
-    // error fails at compile; a runtime error fails at exec — both give a non-zero exit.
-    private static final String CHECK = "import sys; exec(compile(sys.stdin.buffer.read(), 'Main.py', 'exec'), {'__name__': '__main__'})";
+    // Pipe I/O blocks until the container exits, so it must not borrow ForkJoinPool.commonPool threads.
+    // Platform threads on purpose: blocking pipe reads pin virtual threads' carriers in Java 21.
+    private static final Executor IO = task -> {
+        Thread t = new Thread(task, "sandbox-io");
+        t.setDaemon(true);
+        t.start();
+    };
 
     private final SandboxProperties props;
+    private final SandboxRunner runner;
 
     public DockerSandboxExecutor(SandboxProperties props) {
         this.props = props;
+        this.runner = new SandboxRunner(props);
     }
 
     @Override
-    public SandboxResult compile(String sourceCode) {
-        String container = "gradeflow-" + UUID.randomUUID();
-        List<String> cmd = buildCommand(container);
+    public List<SandboxResult> run(Map<String, String> files, List<String> stdins) {
+        return run(files, stdins, props.getTotalSeconds() + 10L);
+    }
 
-        long start = System.nanoTime();
+    List<SandboxResult> run(Map<String, String> files, List<String> stdins, long containerTimeoutSeconds) {
+        if (stdins.isEmpty()) {
+            throw new IllegalArgumentException("At least one stdin is required");
+        }
+        String container = "gradeflow-" + UUID.randomUUID();
+        byte[] payload = runner.payload(files, stdins);
+        boolean ok = false;
+        Process p = null;
         try {
-            Process p = new ProcessBuilder(cmd).start();
-            writeStdin(p, sourceCode); // closes stdin so python reaches EOF and compiles
-            CompletableFuture<String> out = readAsync(p.getInputStream());
-            CompletableFuture<String> err = readAsync(p.getErrorStream());
-            if (!p.waitFor(props.getTimeoutSeconds(), TimeUnit.SECONDS)) {
-                p.destroyForcibly();
-                stopContainer(container);
-                throw new SandboxException("Sandbox timed out after " + props.getTimeoutSeconds() + "s");
+            p = new ProcessBuilder(buildCommand(container)).start();
+            Process started = p;
+            CompletableFuture<Void> written = CompletableFuture.runAsync(() -> writeStdin(started, payload), IO);
+            CompletableFuture<byte[]> out = readAsync(p.getInputStream(), props.getMaxResultBytes() + 1);
+            CompletableFuture<byte[]> err = readAsync(p.getErrorStream(), 2048);
+
+            byte[] result = out.get(containerTimeoutSeconds, TimeUnit.SECONDS);
+            if (result.length > props.getMaxResultBytes()) {
+                throw new SandboxException("Sandbox output exceeded " + props.getMaxResultBytes() + " bytes");
             }
-            long durationMs = (System.nanoTime() - start) / 1_000_000;
-            return new SandboxResult(p.exitValue(), out.join(), err.join(), durationMs);
-        } catch (IOException e) {
-            throw new SandboxException("Could not start the sandbox container", e);
+            if (!p.waitFor(10, TimeUnit.SECONDS)) {
+                throw new SandboxException("Sandbox container did not exit");
+            }
+            written.get(10, TimeUnit.SECONDS);
+            if (p.exitValue() != 0) {
+                throw new SandboxException("Sandbox container exited with " + p.exitValue() + ": "
+                        + new String(err.get(5, TimeUnit.SECONDS), StandardCharsets.UTF_8));
+            }
+            List<SandboxResult> results = runner.parse(new String(result, StandardCharsets.UTF_8), stdins.size());
+            ok = true;
+            return results;
+        } catch (IOException | ExecutionException e) {
+            throw new SandboxException("Sandbox container failed", e);
+        } catch (TimeoutException e) {
+            throw new SandboxException("Sandbox timed out after " + containerTimeoutSeconds + "s", e);
         } catch (InterruptedException e) {
             Thread.currentThread().interrupt();
             throw new SandboxException("Sandbox execution was interrupted", e);
+        } finally {
+            if (!ok) {
+                removeContainer(container);
+                if (p != null) {
+                    p.destroyForcibly(); // also frees the reader threads if docker rm failed
+                }
+            }
         }
     }
 
     List<String> buildCommand(String container) {
-        List<String> command = new java.util.ArrayList<>(List.of(
+        List<String> command = new ArrayList<>(List.of(
                 "docker", "run", "--rm", "-i", "--name", container,
                 "--network", "none", "--user", "10001",
+                "--cap-drop", "ALL", "--security-opt", "no-new-privileges",
                 "--memory", props.getMemory(),
                 "--memory-swap", props.getMemorySwap(),
                 "--cpus", props.getCpus(),
@@ -67,34 +107,38 @@ public class DockerSandboxExecutor implements SandboxExecutor {
         if (props.isReadOnly()) {
             command.add("--read-only");
         }
-        command.addAll(List.of("--tmpfs", props.getTmpfs(), props.getImage(), "-c", CHECK));
+        command.addAll(List.of("--tmpfs", props.getTmpfs(), props.getImage(), "-c", runner.command()));
         return List.copyOf(command);
     }
 
-    private void writeStdin(Process p, String sourceCode) {
+    private void writeStdin(Process p, byte[] payload) {
         try (OutputStream in = p.getOutputStream()) {
-            in.write(sourceCode.getBytes(StandardCharsets.UTF_8));
-        } catch (IOException ignored) {
-            // container may have exited early; exit code + stderr carry the outcome
+            in.write(payload);
+        } catch (IOException e) {
+            throw new UncheckedIOException(e);
         }
     }
 
-    private CompletableFuture<String> readAsync(InputStream stream) {
+    // Reads at most `limit` bytes; an over-limit stream makes the caller fail and remove the container.
+    private static CompletableFuture<byte[]> readAsync(InputStream stream, int limit) {
         return CompletableFuture.supplyAsync(() -> {
             try (stream) {
-                byte[] bytes = stream.readNBytes(props.getMaxOutputBytes());
-                return new String(bytes, StandardCharsets.UTF_8);
+                return stream.readNBytes(limit);
             } catch (IOException e) {
                 throw new UncheckedIOException(e);
             }
-        });
+        }, IO);
     }
 
-    private void stopContainer(String name) {
+    private void removeContainer(String name) {
         try {
-            new ProcessBuilder("docker", "kill", name).start().waitFor(5, TimeUnit.SECONDS);
-        } catch (IOException | InterruptedException ignored) {
-            // best effort; --rm cleans the container up once stopped
+            new ProcessBuilder("docker", "rm", "-f", name)
+                    .redirectErrorStream(true).redirectOutput(ProcessBuilder.Redirect.DISCARD)
+                    .start().waitFor(10, TimeUnit.SECONDS);
+        } catch (IOException e) {
+            // best effort
+        } catch (InterruptedException e) {
+            Thread.currentThread().interrupt();
         }
     }
 }

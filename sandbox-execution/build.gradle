@@ -2,5 +2,7 @@ description = 'Sandbox execution adapters.'
 dependencies {
     api project(':shared-kernel')
     implementation 'org.springframework.boot:spring-boot-starter'
+    implementation 'org.springframework.boot:spring-boot-starter-json'
+    implementation 'org.springframework:spring-web'
     testImplementation 'org.springframework.boot:spring-boot-starter-test'
 }

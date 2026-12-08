@@ -17,14 +17,36 @@ spring:
     port: ${RABBITMQ_PORT:5672}
     username: ${RABBITMQ_USER:autograder}
     password: ${RABBITMQ_PASSWORD:autograder}
+    listener:
+      simple:
+        # a failed evaluation must not be redelivered forever: each attempt can call the paid AI
+        default-requeue-rejected: false
+        prefetch: 1
+        concurrency: ${WORKER_CONCURRENCY:2}
+        retry:
+          enabled: true
+          max-attempts: 3
+          initial-interval: 5s
+          multiplier: 4
+          max-interval: 60s
 
 sandbox:
+  provider: ${SANDBOX_PROVIDER:docker}
+  railway-token: ${RAILWAY_SANDBOX_TOKEN:}
+  railway-environment-id: ${RAILWAY_ENVIRONMENT_ID:}
   image: ${SANDBOX_IMAGE:gradeflow-python-sandbox}
-  timeout-seconds: ${SANDBOX_TIMEOUT_SECONDS:10}
-  max-output-bytes: ${SANDBOX_MAX_OUTPUT_BYTES:65536}
+  test-seconds: ${SANDBOX_TEST_SECONDS:5}
+  total-seconds: ${SANDBOX_TOTAL_SECONDS:50}
+  max-result-bytes: ${SANDBOX_MAX_RESULT_BYTES:1048576}
   memory: ${SANDBOX_MEMORY:256m}
   memory-swap: ${SANDBOX_MEMORY_SWAP:256m}
   cpus: ${SANDBOX_CPUS:0.5}
   pids-limit: ${SANDBOX_PIDS_LIMIT:64}
   read-only: ${SANDBOX_READ_ONLY:true}
   tmpfs: ${SANDBOX_TMPFS:/tmp:rw,noexec,nosuid,size=64m}
+
+ai:
+  deepseek:
+    base-url: ${DEEPSEEK_BASE_URL:https://api.deepseek.com}
+    model: ${DEEPSEEK_MODEL:deepseek-flash}
+    api-key: ${DEEPSEEK_API_KEY}

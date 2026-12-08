@@ -119,6 +119,8 @@ class CourseServiceTest {
         assertStatus(() -> service.setTestCases(owner(), a.getId(), java.util.Collections.singletonList(null)), 400);
         assertStatus(() -> service.setTestCases(owner(), a.getId(),
                 List.of(new TestCase("t", "a\u0000b", "", false))), 400);
+        assertStatus(() -> service.setTestCases(owner(), a.getId(),
+                List.of(new TestCase("t", "a\ud800b", "", false))), 400);
         assertStatus(() -> service.createAssignment(owner(), courseId, "T", "", "PYTHON", null, 101), 400);
     }
 

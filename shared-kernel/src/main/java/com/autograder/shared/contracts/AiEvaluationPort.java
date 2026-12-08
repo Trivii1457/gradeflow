@@ -1,7 +1,12 @@
 package com.autograder.shared.contracts;
 
-/** Extension point for pedagogical feedback generated from execution and grading. */
+import java.util.List;
+import java.util.Map;
+
+/** Rubric review of a submission by an AI model. */
 public interface AiEvaluationPort {
 
-    AiFeedbackResult generateFeedback(ExecutionArtifact artifact, GradingResult gradingResult);
+    /** @throws RuntimeException when the model's answer is unusable; the caller may retry */
+    AiReview review(String statement, Map<String, String> files, List<Criterion> rubric,
+                    List<TestResult> tests);
 }

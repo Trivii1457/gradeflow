@@ -31,7 +31,7 @@ El backend debe estar arrancado (`make api`) junto a PostgreSQL y RabbitMQ (`mak
 ```
 1. POST /api/v1/assignments/{assignmentId}/submissions   -> recibe submissionId + QUEUED
 2. Hacer polling de GET /api/v1/submissions/{submissionId} hasta un estado final
-3. Mostrar el resultado (COMPILED / COMPILE_ERROR / FAILED)
+3. Mostrar el estado (GRADED / FAILED)
 ```
 
 El procesamiento es **asíncrono**: el POST sólo encola. El resultado aparece más tarde al consultar.
@@ -69,33 +69,12 @@ Errores:
 GET /api/v1/submissions/{submissionId}
 ```
 
-Respuesta `200 OK` mientras se procesa (sin `result`):
+Respuesta `200 OK`:
 ```json
-{ "submissionId": "e2b1...uuid", "status": "RUNNING", "result": null }
+{ "submissionId": "e2b1...uuid", "status": "RUNNING", "files": { "main.py": "..." }, "createdAt": "...", "updatedAt": "..." }
 ```
 
-Respuesta `200 OK` tras el procesamiento:
-```json
-{
-  "submissionId": "e2b1...uuid",
-  "status": "COMPILED",
-  "result": {
-    "exitCode": 0,
-    "stdout": "",
-    "stderr": "",
-    "durationMilliseconds": 120
-  }
-}
-```
-
-Error de compilación:
-```json
-{
-  "submissionId": "e2b1...uuid",
-  "status": "COMPILE_ERROR",
-  "result": { "exitCode": 1, "stdout": "", "stderr": "SyntaxError: invalid syntax", "durationMilliseconds": 95 }
-}
-```
+La respuesta ya no incluye `result`; el reporte calificado se expondrá en un endpoint propio.
 
 `404 Not Found` si el `submissionId` no existe.
 
@@ -104,20 +83,18 @@ Error de compilación:
 ## 4. Ciclo de vida del estado
 
 ```
-QUEUED ──> RUNNING ──> COMPILED        (exitCode 0, el código compila)
-                   ├──> COMPILE_ERROR  (el código tiene errores de sintaxis; stderr los describe)
-                   └──> FAILED          (fallo de infraestructura o timeout; no es culpa del código)
+QUEUED ──> RUNNING ──> GRADED     (se ejecutaron los casos y se guardó el reporte)
+                   ├──> RETRYING   (fallo transitorio; se reintentará)
+                   └──> FAILED     (no se puede evaluar)
 ```
 
 | Estado | ¿Final? | Significado para la UI |
 |---|---|---|
 | `QUEUED` | no | En cola, aún no procesada |
-| `RUNNING` | no | El worker la está compilando |
-| `COMPILED` | sí | Compiló correctamente (verde) |
-| `COMPILE_ERROR` | sí | No compila; muestra `result.stderr` (ámbar) |
-| `FAILED` | sí | Error del sistema/timeout; invita a reintentar (rojo) |
-
-`result` es `null` hasta llegar a un estado final.
+| `RUNNING` | no | El worker la está evaluando |
+| `RETRYING` | no | Falló un intento; se volverá a procesar |
+| `GRADED` | sí | Evaluada con nota |
+| `FAILED` | sí | No se pudo evaluar; error del sistema |
 
 ---
 
@@ -128,7 +105,7 @@ No hay websockets ni SSE en Fase 1. Haz polling del GET cada 1–2 s hasta un es
 ```js
 const BASE = "http://localhost:8080/api/v1";
 const ASSIGNMENT = "11111111-1111-1111-1111-111111111111";
-const FINAL = ["COMPILED", "COMPILE_ERROR", "FAILED"];
+const FINAL = ["GRADED", "FAILED"];
 
 async function submitAndWait(sourceCode) {
   const res = await fetch(`${BASE}/assignments/${ASSIGNMENT}/submissions`, {
@@ -153,8 +130,7 @@ async function submitAndWait(sourceCode) {
 ## 6. Manejo de errores
 
 - Los errores de la API devuelven un cuerpo JSON uniforme: `{ "error": "mensaje" }`. No exponen detalles internos.
-- `COMPILE_ERROR` **no es** un error HTTP: el GET responde `200` con `status: "COMPILE_ERROR"`. Trátalo como un resultado válido, no como fallo de red.
-- Distingue en la UI: `400/404` (entrada del usuario) vs `FAILED` (sistema) vs `COMPILE_ERROR` (código del estudiante).
+- Distingue en la UI: `400/404` (entrada del usuario) vs `FAILED` (sistema).
 
 ---
 
@@ -180,4 +156,4 @@ class CorsConfig implements WebMvcConfigurer {
 
 ## 8. Fuera de alcance en Fase 1 (para que el frontend no lo espere)
 
-No existen todavía: login/usuarios/roles, crear o listar asignaciones, listar entregas, reporte calificado (`/report`), múltiples lenguajes (sólo Python), subir archivos (el código va como texto en `sourceCode`). El frontend de Fase 1 se limita a: enviar código Python contra la asignación demo y mostrar el resultado de compilación.
+No existen todavía: login/usuarios/roles, crear o listar asignaciones, listar entregas, reporte calificado (`/report`), múltiples lenguajes (sólo Python), subir archivos (el código va como texto en `sourceCode`). El frontend de Fase 1 se limita a: enviar código Python contra la asignación demo y mostrar el estado de la entrega.

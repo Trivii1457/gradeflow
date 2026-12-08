@@ -17,6 +17,16 @@ spring:
     port: ${RABBITMQ_PORT:5672}
     username: ${RABBITMQ_USER:autograder}
     password: ${RABBITMQ_PASSWORD:autograder}
+  data:
+    redis:
+      url: ${REDIS_URL:redis://localhost:6379}
+      timeout: 1s
+      connect-timeout: 1s
+
+management:
+  health:
+    redis:
+      enabled: false # the cache is optional: the API keeps working without it
 
 server:
   port: ${PORT:${SERVER_PORT:8080}}

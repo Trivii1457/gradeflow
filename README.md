@@ -14,7 +14,7 @@ Implementado:
 - Vinculación de cada submission con su estudiante autenticado.
 - Persistencia en PostgreSQL mediante JPA y Flyway.
 - Procesamiento asíncrono con RabbitMQ y `app-worker`.
-- Ejecución de Python 3.12 en Docker sin red y con usuario no privilegiado.
+- Ejecución de Python 3.14 en Docker sin red y con usuario no privilegiado.
 - Límites de tiempo, salida, memoria, swap, CPU, procesos y escritura del sandbox.
 - Pruebas unitarias, de integración con Testcontainers y del sandbox real cuando la imagen está disponible.
 
@@ -57,7 +57,7 @@ En PowerShell:
 Copy-Item .env.example .env
 ```
 
-Inicia PostgreSQL y RabbitMQ:
+Inicia PostgreSQL, RabbitMQ y Redis:
 
 ```bash
 make infra-up
@@ -101,31 +101,50 @@ Módulos actuales:
 | `shared-kernel` | Tipos compartidos, cola y contratos SPI. |
 | `identity` | Usuarios, roles, BCrypt y emisión/validación de JWT. |
 | `assignments` | Cursos, matrículas, tareas y reglas de acceso. |
-| `submissions` | Entregas, estados, resultados y autorización por matrícula/propiedad. |
+| `submissions` | Entregas, estados y autorización por matrícula/propiedad. |
 | `sandbox-execution` | Puerto y adaptador Docker para ejecutar Python. |
 | `evaluation-orchestrator` | Coordina sandbox, grading y feedback. |
 | `app-api` | API HTTP, Flyway y publicación en RabbitMQ. |
 | `app-worker` | Consumo de mensajes y procesamiento asíncrono. |
 
-`grading`, `ai-evaluation` y `plagiarism` están preparados para fases posteriores. `grading` y `ai-evaluation` proporcionan fallbacks no-op mediante puertos compartidos.
+`grading`, `ai-evaluation` y `plagiarism` están preparados para fases posteriores. `grading` calcula la nota final y guarda el reporte; `ai-evaluation` revisa con DeepSeek y el worker no arranca sin `DEEPSEEK_API_KEY`.
 
 ## Sandbox y configuración
 
-El worker ejecuta el código Python con `exec` dentro de un contenedor efímero. El comando mantiene `--network none`, usuario `10001`, timeout y truncamiento de salida, y añade:
+El worker lanza un contenedor efímero por entrega: recibe todos los archivos y entradas como JSON por stdin, `runner.py` ejecuta `main.py` una vez por entrada y devuelve un único JSON. El comando mantiene `--network none`, usuario `10001`, `--cap-drop ALL`, `no-new-privileges`, timeout y truncamiento de salida, y añade:
 
 | Propiedad | Variable | Valor por defecto |
 |---|---|---:|
+| Proveedor | `SANDBOX_PROVIDER` | `docker` (o `railway`) |
+| Token de proyecto Railway | `RAILWAY_SANDBOX_TOKEN` | vacío; obligatorio con `railway` |
+| Entorno Railway | `RAILWAY_ENVIRONMENT_ID` | vacío; lo define Railway; obligatorio con `railway` |
 | Imagen | `SANDBOX_IMAGE` | `gradeflow-python-sandbox` |
-| Timeout | `SANDBOX_TIMEOUT_SECONDS` | `10` s |
-| Salida máxima | `SANDBOX_MAX_OUTPUT_BYTES` | `65536` bytes |
+| Tiempo por caso | `SANDBOX_TEST_SECONDS` | `5` s |
+| Tiempo por entrega | `SANDBOX_TOTAL_SECONDS` | `50` s |
+| Resultado máximo | `SANDBOX_MAX_RESULT_BYTES` | `1048576` bytes |
 | Memoria | `SANDBOX_MEMORY` | `256m` |
 | Memoria + swap | `SANDBOX_MEMORY_SWAP` | `256m` |
 | CPU | `SANDBOX_CPUS` | `0.5` |
 | Procesos | `SANDBOX_PIDS_LIMIT` | `64` |
 | Solo lectura | `SANDBOX_READ_ONLY` | `true` |
 | Temporal | `SANDBOX_TMPFS` | `/tmp:rw,noexec,nosuid,size=64m` |
+| Clave DeepSeek (obligatoria en el worker) | `DEEPSEEK_API_KEY` | sin valor |
+| Modelo DeepSeek | `DEEPSEEK_MODEL` | `deepseek-flash` |
+| URL base DeepSeek | `DEEPSEEK_BASE_URL` | `https://api.deepseek.com` |
+
+Con `SANDBOX_PROVIDER=railway` (producción, donde no hay Docker) el worker crea una VM desechable de Railway por entrega, con red aislada, ejecuta el mismo `runner.py` como usuario `10001` sin red (`unshare -n`) y la destruye siempre al terminar; si falta `RAILWAY_SANDBOX_TOKEN` o `RAILWAY_ENVIRONMENT_ID`, el worker no arranca. La prueba real `RailwayLiveSandboxTest` solo corre con ambas variables exportadas.
 
 Estos valores son adecuados para desarrollo local y deben revisarse antes de producción.
+
+### Fallos, reintentos y reencolado
+
+Si evaluar una entrega falla, el worker la reintenta en el mismo proceso hasta 3 intentos (esperas de 5 s y 20 s). Si todos fallan, la entrega queda `FAILED` y el mensaje pasa a la cola `submissions.evaluate.dlq` (visible en el panel de RabbitMQ, puerto `RABBITMQ_MANAGEMENT_PORT`). Si la API no logra publicar el mensaje, responde 503 y la entrega queda `FAILED`, así que el estudiante puede volver a entregar. El docente del curso (o un ADMIN) reencola con `POST /api/v1/submissions/{id}/retry`: acepta `FAILED`, `QUEUED` y `RUNNING`/`RETRYING` sin cambios en 15 minutos. `WORKER_CONCURRENCY` (por defecto `2`) fija los consumidores del worker.
+
+Los brokers locales existentes conservan la cola anterior `gradeflow.submissions`: ya no se usa y se puede borrar. Las entregas cuyos mensajes estaban en esa cola, y las que quedaron `QUEUED` porque fallaron a la vez el broker y la base de datos, se recuperan con el endpoint de reencolado (`POST /api/v1/submissions/{id}/retry`).
+
+### Caché de reportes
+
+`GET /api/v1/submissions/{id}/report` guarda el reporte completo en Redis (`REDIS_URL`, por defecto `redis://localhost:6379`; `REDIS_PORT` para el contenedor) durante 1 h. Es solo caché: sin Redis la API sigue respondiendo desde PostgreSQL, y el worker no lo usa. A los estudiantes no se les envían los datos de los casos ocultos.
 
 ## Infraestructura local
 
@@ -206,7 +225,7 @@ Consultar una entrega:
 curl -H "Authorization: Bearer $STUDENT_TOKEN" http://localhost:8080/api/v1/submissions/<submissionId>
 ```
 
-Estados: `QUEUED`, `RUNNING`, `COMPILED`, `COMPILE_ERROR` y `FAILED`. El contrato completo está en [api-contract/openapi.yaml](api-contract/openapi.yaml) y la guía de integración en [docs/frontend-integration.md](docs/frontend-integration.md).
+Estados: `QUEUED`, `RUNNING`, `RETRYING`, `GRADED` y `FAILED`. El contrato completo está en [api-contract/openapi.yaml](api-contract/openapi.yaml) y la guía de integración en [docs/frontend-integration.md](docs/frontend-integration.md).
 
 ## Comandos
 

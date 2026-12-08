@@ -1,12 +1,18 @@
 package com.autograder.sandbox;
 
-/** Runs a compilation check on student source in an isolated environment. */
+import java.util.List;
+import java.util.Map;
+
+/** Runs student Python in an isolated environment. */
 public interface SandboxExecutor {
 
     /**
-     * @param sourceCode the student's source
-     * @return the controlled result (exit code, captured output, duration)
-     * @throws SandboxException on infrastructure failure (container could not run, timeout)
+     * Runs {@code main.py} once per stdin, each case in a fresh directory.
+     *
+     * @param files project files by relative path
+     * @param stdins one entry per test case, must not be empty
+     * @return one result per stdin, in the same order
+     * @throws SandboxException on infrastructure failure only (container, timeout, invalid output)
      */
-    SandboxResult compile(String sourceCode);
+    List<SandboxResult> run(Map<String, String> files, List<String> stdins);
 }

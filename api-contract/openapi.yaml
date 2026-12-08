@@ -214,7 +214,7 @@ paths:
   /api/v1/assignments/{assignmentId}/submissions:
     post:
       tags: [Submissions]
-      summary: Registra y encola una entrega Python del estudiante autenticado
+      summary: Registra y encola una entrega Python (varios archivos) del estudiante autenticado
       parameters:
         - $ref: '#/components/parameters/AssignmentId'
       requestBody:
@@ -232,10 +232,62 @@ paths:
         '401': { $ref: '#/components/responses/Unauthorized' }
         '403': { $ref: '#/components/responses/Forbidden' }
         '404': { $ref: '#/components/responses/NotFound' }
+        '409':
+          description: La tarea aún no tiene casos de prueba y rúbrica, o el estudiante ya tiene una entrega QUEUED, RUNNING o RETRYING para ella.
+          content:
+            application/problem+json:
+              schema: { $ref: '#/components/schemas/ErrorResponse' }
+        '503':
+          description: No se pudo publicar en la cola; la entrega queda FAILED y el estudiante puede volver a entregar.
+          content:
+            application/problem+json:
+              schema: { $ref: '#/components/schemas/ErrorResponse' }
         '422':
           description: Entrega fuera de plazo.
           content:
             application/json:
+              schema: { $ref: '#/components/schemas/ErrorResponse' }
+    get:
+      tags: [Submissions]
+      summary: Lista entregas de una tarea (el estudiante solo ve las suyas), más recientes primero
+      parameters:
+        - $ref: '#/components/parameters/AssignmentId'
+        - { in: query, name: page, schema: { type: integer, minimum: 0, default: 0 } }
+        - { in: query, name: size, schema: { type: integer, minimum: 1, maximum: 100, default: 20 } }
+      responses:
+        '200':
+          description: Página de entregas, sin el contenido de los archivos.
+          content:
+            application/json:
+              schema: { $ref: '#/components/schemas/SubmissionPage' }
+        '400': { $ref: '#/components/responses/BadRequest' }
+        '401': { $ref: '#/components/responses/Unauthorized' }
+        '403': { $ref: '#/components/responses/Forbidden' }
+        '404': { $ref: '#/components/responses/NotFound' }
+  /api/v1/submissions/{submissionId}/retry:
+    post:
+      tags: [Submissions]
+      summary: Reencola una entrega FAILED, QUEUED o atascada (RUNNING/RETRYING sin cambios en 15 minutos); solo el docente del curso o ADMIN
+      parameters:
+        - $ref: '#/components/parameters/SubmissionId'
+      responses:
+        '202':
+          description: Entrega reencolada (mismo cuerpo que al entregar).
+          content:
+            application/json:
+              schema: { $ref: '#/components/schemas/SubmissionAccepted' }
+        '401': { $ref: '#/components/responses/Unauthorized' }
+        '403': { $ref: '#/components/responses/Forbidden' }
+        '404': { $ref: '#/components/responses/NotFound' }
+        '409':
+          description: La entrega está GRADED, sigue en curso, o el estudiante ya tiene una entrega más nueva en curso.
+          content:
+            application/problem+json:
+              schema: { $ref: '#/components/schemas/ErrorResponse' }
+        '503':
+          description: No se pudo publicar en la cola; la entrega queda FAILED y se puede reintentar.
+          content:
+            application/problem+json:
               schema: { $ref: '#/components/schemas/ErrorResponse' }
   /api/v1/submissions/{submissionId}:
     get:
@@ -245,13 +297,38 @@ paths:
         - $ref: '#/components/parameters/SubmissionId'
       responses:
         '200':
-          description: Estado y resultado de la entrega.
+          description: Estado de la entrega.
           content:
             application/json:
               schema: { $ref: '#/components/schemas/SubmissionView' }
         '401': { $ref: '#/components/responses/Unauthorized' }
         '403': { $ref: '#/components/responses/Forbidden' }
         '404': { $ref: '#/components/responses/NotFound' }
+  /api/v1/submissions/{submissionId}/report:
+    get:
+      tags: [Submissions]
+      summary: Reporte de una entrega GRADED (el estudiante dueño, el docente del curso o ADMIN)
+      description: >
+        Los docentes y ADMIN reciben todos los casos completos. El estudiante recibe los casos ocultos
+        solo con name, hidden y passed (los demás campos están ausentes, no son null), para que no pueda
+        copiar las respuestas. La respuesta completa se guarda en caché (Redis, 1 h) sin invalidación porque
+        un reporte GRADED no cambia; si Redis no responde, se lee de la base de datos.
+      parameters:
+        - $ref: '#/components/parameters/SubmissionId'
+      responses:
+        '200':
+          description: Reporte.
+          content:
+            application/json:
+              schema: { $ref: '#/components/schemas/ReportView' }
+        '401': { $ref: '#/components/responses/Unauthorized' }
+        '403': { $ref: '#/components/responses/Forbidden' }
+        '404': { $ref: '#/components/responses/NotFound' }
+        '409':
+          description: La entrega aún no está calificada, o su evaluación falló y no tiene reporte (el mensaje de detail lo distingue).
+          content:
+            application/problem+json:
+              schema: { $ref: '#/components/schemas/ErrorResponse' }
 components:
   securitySchemes:
     bearerAuth:
@@ -412,13 +489,25 @@ components:
         ready: { type: boolean, description: Verdadero si tiene casos de prueba y rúbrica. }
     SubmissionRequest:
       type: object
-      required: [sourceCode]
+      required: [files]
       properties:
-        sourceCode:
-          type: string
-          minLength: 1
-          maxLength: 1000000
-          description: Código Python UTF-8, máximo efectivo de 1 MB por bytes.
+        files:
+          type: array
+          minItems: 1
+          maxItems: 20
+          description: >-
+            Proyecto Python; debe incluir main.py no vacío. Rutas únicas. Máximo 256 KB (262144 bytes UTF-8)
+            sumando los contenidos. El contenido no puede tener NUL ni sustitutos UTF-16 sin pareja.
+          items:
+            type: object
+            required: [path, content]
+            properties:
+              path:
+                type: string
+                maxLength: 200
+                pattern: '^[A-Za-z_]\w*(/[A-Za-z_]\w*)*\.py$'
+                example: modelos/cuenta.py
+              content: { type: string }
     SubmissionAccepted:
       type: object
       properties:
@@ -428,17 +517,81 @@ components:
       type: object
       properties:
         submissionId: { type: string, format: uuid }
-        status: { type: string, enum: [QUEUED, RUNNING, COMPILED, COMPILE_ERROR, FAILED] }
-        result:
-          nullable: true
-          allOf: [{ $ref: '#/components/schemas/CompilationResult' }]
-    CompilationResult:
+        status: { type: string, enum: [QUEUED, RUNNING, RETRYING, GRADED, FAILED] }
+        files:
+          type: object
+          description: Contenido por ruta.
+          additionalProperties: { type: string }
+        createdAt: { type: string, format: date-time }
+        updatedAt: { type: string, format: date-time }
+    ReportView:
       type: object
       properties:
+        submissionId: { type: string, format: uuid }
+        status: { type: string, enum: [GRADED] }
+        finalScore: { type: number, format: double, minimum: 0, maximum: 5, multipleOf: 0.01 }
+        tests:
+          type: object
+          properties:
+            passed: { type: integer }
+            total: { type: integer }
+            cases:
+              type: array
+              items: { $ref: '#/components/schemas/ReportCase' }
+        rubric:
+          type: array
+          items:
+            type: object
+            properties:
+              criterion: { type: string }
+              score: { type: number }
+              max: { type: integer }
+              comment: { type: string }
+        annotations:
+          type: array
+          items:
+            type: object
+            properties:
+              file: { type: string }
+              line: { type: integer }
+              category: { type: string }
+              snippet: { type: string }
+              suggestion: { type: string }
+        model: { type: string }
+    ReportCase:
+      type: object
+      description: Un caso oculto visto por un estudiante trae solo name, hidden y passed; los demás campos faltan.
+      required: [name, hidden, passed]
+      properties:
+        name: { type: string }
+        hidden: { type: boolean }
+        passed: { type: boolean }
+        timedOut: { type: boolean }
         exitCode: { type: integer }
+        stdin: { type: string }
+        expectedOutput: { type: string }
         stdout: { type: string }
         stderr: { type: string }
-        durationMilliseconds: { type: integer, format: int64 }
+        durationMs: { type: integer, format: int64 }
+    SubmissionItem:
+      type: object
+      properties:
+        submissionId: { type: string, format: uuid }
+        studentId: { type: string, format: uuid, nullable: true }
+        studentName: { type: string, nullable: true, description: Solo para profesores y administradores. }
+        status: { type: string, enum: [QUEUED, RUNNING, RETRYING, GRADED, FAILED] }
+        finalScore: { type: number, format: double, minimum: 0, maximum: 5, multipleOf: 0.01, nullable: true, description: Nota final con dos decimales; null mientras la entrega no está GRADED. }
+        createdAt: { type: string, format: date-time }
+        updatedAt: { type: string, format: date-time }
+    SubmissionPage:
+      type: object
+      properties:
+        items:
+          type: array
+          items: { $ref: '#/components/schemas/SubmissionItem' }
+        page: { type: integer }
+        size: { type: integer }
+        total: { type: integer, format: int64 }
     ErrorResponse:
       type: object
       description: RFC 9457 problem details.
