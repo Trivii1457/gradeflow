@@ -12,7 +12,9 @@ import org.springframework.http.HttpEntity;
 import org.springframework.http.HttpHeaders;
 import org.springframework.http.HttpMethod;
 import org.springframework.http.HttpStatus;
+import org.springframework.http.MediaType;
 import org.springframework.http.ResponseEntity;
+import org.springframework.test.context.TestPropertySource;
 import org.testcontainers.containers.PostgreSQLContainer;
 import org.testcontainers.containers.RabbitMQContainer;
 import org.testcontainers.junit.jupiter.Container;
@@ -21,6 +23,10 @@ import org.testcontainers.junit.jupiter.Testcontainers;
 /** Authenticated course, enrollment, assignment and submission flow. */
 @Testcontainers
 @SpringBootTest(webEnvironment = SpringBootTest.WebEnvironment.RANDOM_PORT)
+@TestPropertySource(properties = {
+        "security.jwt.secret=test-secret-test-secret-test-secret-0123",
+        "security.teacher-signup-code=test-code"
+})
 class SubmissionApiIntegrationTest {
 
     @Container @ServiceConnection
@@ -67,12 +73,83 @@ class SubmissionApiIntegrationTest {
                 "/api/v1/assignments/11111111-1111-1111-1111-111111111111/submissions",
                 Map.of("sourceCode", "print('hi')"), Map.class);
         assertThat(response.getStatusCode()).isEqualTo(HttpStatus.UNAUTHORIZED);
-        assertThat(response.getBody().get("error")).isEqualTo("Authentication required");
+        assertThat(response.getBody().get("detail")).isEqualTo("Authentication required");
+    }
+
+    @Test
+    void malformedJsonIsA400Problem() {
+        HttpHeaders headers = new HttpHeaders();
+        headers.setContentType(MediaType.APPLICATION_JSON);
+        ResponseEntity<Map> response = rest.postForEntity("/api/v1/auth/login",
+                new HttpEntity<>("{", headers), Map.class);
+        assertThat(response.getStatusCode()).isEqualTo(HttpStatus.BAD_REQUEST);
+        assertThat(response.getHeaders().getContentType().toString()).startsWith("application/problem+json");
+    }
+
+    @Test
+    void invalidUuidIsA400Problem() {
+        String token = register("uuid@example.com", "Uuid", "STUDENT");
+        ResponseEntity<Map> response = rest.exchange("/api/v1/submissions/not-a-uuid", HttpMethod.GET,
+                entity(token, null), Map.class);
+        assertThat(response.getStatusCode()).isEqualTo(HttpStatus.BAD_REQUEST);
+        assertThat(response.getHeaders().getContentType().toString()).startsWith("application/problem+json");
+    }
+
+    @Test
+    void missingTokenIsA401Problem() {
+        ResponseEntity<Map> response = rest.getForEntity("/api/v1/courses", Map.class);
+        assertThat(response.getStatusCode()).isEqualTo(HttpStatus.UNAUTHORIZED);
+        assertThat(response.getHeaders().getContentType().toString()).startsWith("application/problem+json");
+        assertThat(response.getBody().get("detail")).isEqualTo("Authentication required");
+    }
+
+    @Test
+    void shortPasswordIsRejected() {
+        ResponseEntity<Map> response = rest.postForEntity("/api/v1/auth/register",
+                Map.of("email", "short@example.com", "password", "1234567", "fullName", "Short", "role", "STUDENT"),
+                Map.class);
+        assertThat(response.getStatusCode()).isEqualTo(HttpStatus.BAD_REQUEST);
+        assertThat((String) response.getBody().get("detail")).contains("password");
+    }
+
+    @Test
+    void teacherWithoutCodeIsForbidden() {
+        ResponseEntity<Map> response = rest.postForEntity("/api/v1/auth/register",
+                Map.of("email", "nocode@example.com", "password", "Password123!", "fullName", "T", "role", "TEACHER"),
+                Map.class);
+        assertThat(response.getStatusCode()).isEqualTo(HttpStatus.FORBIDDEN);
+    }
+
+    @Test
+    void meReturnsTokenIdentity() {
+        String token = register("me@example.com", "Me", "STUDENT");
+        ResponseEntity<Map> response = rest.exchange("/api/v1/me", HttpMethod.GET, entity(token, null), Map.class);
+        assertThat(response.getStatusCode()).isEqualTo(HttpStatus.OK);
+        assertThat(response.getBody()).containsEntry("email", "me@example.com").containsEntry("role", "STUDENT")
+                .containsKey("id").hasSize(3);
+    }
+
+    @Test
+    void allowedOriginPassesPreflight() {
+        assertThat(preflight("http://localhost:3000").getStatusCode()).isEqualTo(HttpStatus.OK);
+    }
+
+    @Test
+    void unknownOriginFailsPreflight() {
+        assertThat(preflight("https://evil.example").getStatusCode()).isEqualTo(HttpStatus.FORBIDDEN);
+    }
+
+    private ResponseEntity<String> preflight(String origin) {
+        HttpHeaders headers = new HttpHeaders();
+        headers.set(HttpHeaders.ORIGIN, origin);
+        headers.set(HttpHeaders.ACCESS_CONTROL_REQUEST_METHOD, "GET");
+        return rest.exchange("/api/v1/courses", HttpMethod.OPTIONS, new HttpEntity<>(headers), String.class);
     }
 
     private String register(String email, String fullName, String role) {
         ResponseEntity<Map> response = rest.postForEntity("/api/v1/auth/register",
-                Map.of("email", email, "password", "Password123!", "fullName", fullName, "role", role), Map.class);
+                Map.of("email", email, "password", "Password123!", "fullName", fullName, "role", role,
+                        "teacherCode", "test-code"), Map.class);
         assertThat(response.getStatusCode()).isEqualTo(HttpStatus.CREATED);
         return (String) response.getBody().get("accessToken");
     }

@@ -3,8 +3,11 @@ package com.autograder.identity;
 import com.autograder.shared.AuthenticatedUser;
 import com.autograder.shared.BusinessException;
 import com.autograder.shared.UserRole;
+import java.nio.charset.StandardCharsets;
+import java.security.MessageDigest;
 import java.time.Instant;
 import java.util.UUID;
+import org.springframework.beans.factory.annotation.Value;
 import org.springframework.security.crypto.password.PasswordEncoder;
 import org.springframework.boot.autoconfigure.condition.ConditionalOnBean;
 import org.springframework.stereotype.Service;
@@ -18,16 +21,26 @@ public class AuthService {
     private final PasswordEncoder passwordEncoder;
     private final JwtTokenService tokens;
 
-    public AuthService(UserRepository users, PasswordEncoder passwordEncoder, JwtTokenService tokens) {
+    private final byte[] teacherSignupCode;
+
+    public AuthService(UserRepository users, PasswordEncoder passwordEncoder, JwtTokenService tokens,
+                       @Value("${security.teacher-signup-code}") String teacherSignupCode) {
+        this.teacherSignupCode = teacherSignupCode.getBytes(StandardCharsets.UTF_8);
         this.users = users;
         this.passwordEncoder = passwordEncoder;
         this.tokens = tokens;
     }
 
     @Transactional
-    public AuthResult register(String email, String password, String fullName, UserRole role) {
+    public AuthResult register(String email, String password, String fullName, UserRole role,
+                               String teacherCode) {
         if (role == UserRole.ADMIN) {
             throw new BusinessException(400, "ADMIN registration is not allowed");
+        }
+        // A blank configured code never matches, so nobody can register as a teacher.
+        if (role == UserRole.TEACHER && (teacherSignupCode.length == 0 || teacherCode == null
+                || !MessageDigest.isEqual(teacherSignupCode, teacherCode.getBytes(StandardCharsets.UTF_8)))) {
+            throw new BusinessException(403, "Invalid teacher signup code");
         }
         String normalizedEmail = normalizeEmail(email);
         if (users.existsByEmail(normalizedEmail)) {

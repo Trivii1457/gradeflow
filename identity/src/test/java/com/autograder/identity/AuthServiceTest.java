@@ -27,12 +27,12 @@ class AuthServiceTest {
 
     @BeforeEach
     void setUp() {
-        service = new AuthService(users, encoder, tokens);
+        service = new AuthService(users, encoder, tokens, "code");
     }
 
     @Test
     void rejectsAdminSelfRegistration() {
-        assertThatThrownBy(() -> service.register("admin@example.com", "secret", "Admin", UserRole.ADMIN))
+        assertThatThrownBy(() -> service.register("admin@example.com", "secret", "Admin", UserRole.ADMIN, null))
                 .isInstanceOf(BusinessException.class)
                 .satisfies(error -> org.assertj.core.api.Assertions.assertThat(((BusinessException) error).getStatus()).isEqualTo(400));
     }
@@ -40,9 +40,32 @@ class AuthServiceTest {
     @Test
     void rejectsDuplicateEmail() {
         when(users.existsByEmail("teacher@example.com")).thenReturn(true);
-        assertThatThrownBy(() -> service.register("teacher@example.com", "secret", "Teacher", UserRole.TEACHER))
+        assertThatThrownBy(() -> service.register("teacher@example.com", "secret", "Teacher", UserRole.TEACHER, "code"))
                 .isInstanceOf(BusinessException.class)
                 .satisfies(error -> org.assertj.core.api.Assertions.assertThat(((BusinessException) error).getStatus()).isEqualTo(409));
+    }
+
+    @Test
+    void teacherNeedsSignupCode() {
+        for (String code : new String[] {null, "wrong", ""}) {
+            assertThatThrownBy(() -> service.register("t@example.com", "password1", "T", UserRole.TEACHER, code))
+                    .isInstanceOf(BusinessException.class)
+                    .satisfies(error -> org.assertj.core.api.Assertions.assertThat(((BusinessException) error).getStatus()).isEqualTo(403));
+        }
+    }
+
+    @Test
+    void blankConfiguredCodeBlocksTeachers() {
+        AuthService blank = new AuthService(users, encoder, tokens, "");
+        assertThatThrownBy(() -> blank.register("t@example.com", "password1", "T", UserRole.TEACHER, ""))
+                .isInstanceOf(BusinessException.class);
+    }
+
+    @Test
+    void studentDoesNotNeedSignupCode() {
+        when(encoder.encode("password1")).thenReturn("hash");
+        when(users.save(any(User.class))).thenAnswer(i -> i.getArgument(0));
+        service.register("s@example.com", "password1", "S", UserRole.STUDENT, null);
     }
 
     @Test

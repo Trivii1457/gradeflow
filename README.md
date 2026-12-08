@@ -160,7 +160,7 @@ Registrar un profesor y guardar su token:
 ```bash
 TEACHER_TOKEN=$(curl -s -X POST http://localhost:8080/api/v1/auth/register \
   -H 'Content-Type: application/json' \
-  -d '{"email":"teacher@example.com","password":"Password123!","fullName":"Teacher One","role":"TEACHER"}' | jq -r .accessToken)
+  -d '{"email":"teacher@example.com","password":"Password123!","fullName":"Teacher One","role":"TEACHER","teacherCode":"gradeflow-local-teacher-code"}' | jq -r .accessToken)
 ```
 
 Crear un curso:

@@ -1,4 +1,6 @@
 spring:
+  config:
+    import: "optional:file:../.env[.properties]"
   application:
     name: app-api
   datasource:
@@ -17,9 +19,13 @@ spring:
     password: ${RABBITMQ_PASSWORD:autograder}
 
 server:
-  port: ${SERVER_PORT:8080}
+  port: ${PORT:${SERVER_PORT:8080}}
 
 security:
+  teacher-signup-code: ${TEACHER_SIGNUP_CODE}
   jwt:
-    secret: ${JWT_SECRET:gradeflow-local-development-secret-change-me-32}
+    secret: ${JWT_SECRET}
     expiration-ms: ${JWT_EXPIRATION_MS:86400000}
+
+cors:
+  allowed-origins: ${CORS_ALLOWED_ORIGINS:http://localhost:3000}
