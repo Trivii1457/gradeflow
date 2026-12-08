@@ -42,6 +42,9 @@ public class AuthService {
                 || !MessageDigest.isEqual(teacherSignupCode, teacherCode.getBytes(StandardCharsets.UTF_8)))) {
             throw new BusinessException(403, "Invalid teacher signup code");
         }
+        if (password.getBytes(StandardCharsets.UTF_8).length > 72) { // BCrypt limit, in bytes
+            throw new BusinessException(400, "Password exceeds 72 bytes");
+        }
         String normalizedEmail = normalizeEmail(email);
         if (users.existsByEmail(normalizedEmail)) {
             throw new BusinessException(409, "Email already registered");

@@ -7,7 +7,17 @@ spring:
     url: ${SPRING_DATASOURCE_URL:jdbc:postgresql://localhost:5432/autograder}
     username: ${SPRING_DATASOURCE_USERNAME:autograder}
     password: ${SPRING_DATASOURCE_PASSWORD:autograder}
+  autoconfigure:
+    # JWT filter authenticates; the default in-memory user is unused and logs a generated password
+    exclude: org.springframework.boot.autoconfigure.security.servlet.UserDetailsServiceAutoConfiguration
+  web: # error texts are part of the contract: always English, whatever Accept-Language says
+    locale: en
+    locale-resolver: fixed
+  jackson:
+    deserialization:
+      accept-float-as-int: false # 2.5 is a 400, not a silent 2
   jpa:
+    open-in-view: false
     hibernate:
       ddl-auto: validate
   flyway:
@@ -17,6 +27,16 @@ spring:
     port: ${RABBITMQ_PORT:5672}
     username: ${RABBITMQ_USER:autograder}
     password: ${RABBITMQ_PASSWORD:autograder}
+  data:
+    redis:
+      url: ${REDIS_URL:redis://localhost:6379}
+      timeout: 1s
+      connect-timeout: 1s
+
+management:
+  health:
+    redis:
+      enabled: false # the cache is optional: the API keeps working without it
 
 server:
   port: ${PORT:${SERVER_PORT:8080}}

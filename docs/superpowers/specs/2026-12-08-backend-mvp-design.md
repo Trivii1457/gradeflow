@@ -134,7 +134,7 @@ La salida esperada nunca entra al sandbox, así que el código del estudiante no
 | PUT | `/assignments/{id}/test-cases` | docente del curso, ADMIN | sí |
 | PUT | `/assignments/{id}/rubric` | docente del curso, ADMIN | sí |
 | POST | `/assignments/{id}/submissions` | STUDENT, ADMIN | cuerpo con `files` |
-| GET | `/assignments/{id}/submissions` | docente: todas; estudiante: las suyas | sí, paginado |
+| GET | `/assignments/{id}/submissions` | docente: todas; estudiante: las suyas | sí, paginado, con `finalScore` (null si no está `GRADED`) |
 | GET | `/submissions/{id}` | igual que hoy | devuelve `files` y fechas |
 | GET | `/submissions/{id}/report` | igual que `/submissions/{id}` | sí, 409 si no está `GRADED` |
 | POST | `/submissions/{id}/retry` | docente del curso, ADMIN | sí |

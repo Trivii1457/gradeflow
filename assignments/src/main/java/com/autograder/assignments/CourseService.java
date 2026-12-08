@@ -2,6 +2,7 @@ package com.autograder.assignments;
 
 import com.autograder.shared.AuthenticatedUser;
 import com.autograder.shared.BusinessException;
+import com.autograder.shared.StoredText;
 import com.autograder.shared.UserRole;
 import com.autograder.shared.contracts.Criterion;
 import com.autograder.shared.contracts.TestCase;
@@ -189,8 +190,8 @@ public class CourseService {
     }
 
     private static void requireText(String text, int maxBytes, String field) {
-        if (text.indexOf('\u0000') >= 0) {
-            throw new BusinessException(400, field + " must not contain NUL characters");
+        if (!StoredText.isStorable(text)) {
+            throw new BusinessException(400, field + " must not contain NUL or unpaired surrogate characters");
         }
         if (text.getBytes(StandardCharsets.UTF_8).length > maxBytes) {
             throw new BusinessException(400, field + " exceeds " + maxBytes + " bytes");

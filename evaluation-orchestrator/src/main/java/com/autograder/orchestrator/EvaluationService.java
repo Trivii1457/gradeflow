@@ -1,81 +1,105 @@
 package com.autograder.orchestrator;
 
-import com.autograder.sandbox.SandboxException;
+import com.autograder.assignments.Assignment;
+import com.autograder.assignments.AssignmentRepository;
+import com.autograder.grading.Grader;
+import com.autograder.grading.ReportService;
 import com.autograder.sandbox.SandboxExecutor;
 import com.autograder.sandbox.SandboxResult;
 import com.autograder.shared.contracts.AiEvaluationPort;
-import com.autograder.shared.contracts.ExecutionArtifact;
-import com.autograder.shared.contracts.GradingPort;
-import com.autograder.submissions.CompilationResult;
-import com.autograder.submissions.CompilationResultRepository;
+import com.autograder.shared.contracts.AiReview;
+import com.autograder.shared.contracts.Report;
+import com.autograder.shared.contracts.TestCase;
+import com.autograder.shared.contracts.TestResult;
 import com.autograder.submissions.Submission;
 import com.autograder.submissions.SubmissionRepository;
 import com.autograder.submissions.SubmissionStatus;
+import java.time.Instant;
+import java.util.List;
 import java.util.UUID;
 import org.slf4j.Logger;
 import org.slf4j.LoggerFactory;
 import org.springframework.stereotype.Service;
-import org.springframework.transaction.annotation.Transactional;
+import org.springframework.transaction.support.TransactionTemplate;
 
-/** Worker-side flow: load a queued submission, run the sandbox, persist the outcome. */
+/** Worker-side flow: run the test cases, ask the AI for the rubric, grade and store one report. */
 @Service
 public class EvaluationService {
 
     private static final Logger log = LoggerFactory.getLogger(EvaluationService.class);
 
     private final SubmissionRepository submissions;
-    private final CompilationResultRepository results;
+    private final AssignmentRepository assignments;
     private final SandboxExecutor sandbox;
-    private final GradingPort grading;
-    private final AiEvaluationPort aiEvaluation;
+    private final AiEvaluationPort ai;
+    private final ReportService reports;
+    private final TransactionTemplate transaction;
 
-    public EvaluationService(SubmissionRepository submissions, CompilationResultRepository results,
-                             SandboxExecutor sandbox, GradingPort grading,
-                             AiEvaluationPort aiEvaluation) {
+    public EvaluationService(SubmissionRepository submissions, AssignmentRepository assignments,
+                             SandboxExecutor sandbox, AiEvaluationPort ai, ReportService reports,
+                             TransactionTemplate transaction) {
         this.submissions = submissions;
-        this.results = results;
+        this.assignments = assignments;
         this.sandbox = sandbox;
-        this.grading = grading;
-        this.aiEvaluation = aiEvaluation;
+        this.ai = ai;
+        this.reports = reports;
+        this.transaction = transaction;
     }
 
-    @Transactional
+    // Not @Transactional: every status change is committed on its own, so RUNNING is visible while the
+    // sandbox works. Changes are conditional updates, so a slow or redelivered run never overwrites a
+    // submission that another worker already finished. Any failure marks RETRYING and is rethrown.
     public void evaluate(UUID submissionId) {
         Submission submission = submissions.findById(submissionId).orElse(null);
         if (submission == null) {
             log.warn("Evaluation skipped: submission {} not found", submissionId);
             return;
         }
-        submission.changeStatus(SubmissionStatus.RUNNING);
-        submissions.save(submission);
-
+        if (move(submissionId, SubmissionStatus.RUNNING) == 0) {
+            log.info("Evaluation skipped: submission {} is already finished", submissionId);
+            return;
+        }
+        Assignment assignment = assignments.findById(submission.getAssignmentId()).orElse(null);
+        if (assignment == null || !assignment.isReady()) {
+            log.warn("Submission {} failed: its assignment is missing or no longer has test cases and rubric",
+                    submissionId);
+            move(submissionId, SubmissionStatus.FAILED);
+            return;
+        }
         try {
-            SandboxResult r = sandbox.compile(submission.getSourceCode());
-            ExecutionArtifact artifact = new ExecutionArtifact(
-                    submission.getId(), submission.getAssignmentId(), submission.getSourceCode(),
-                    r.stdout(), r.stderr(), r.exitCode(), r.durationMilliseconds(), false,
-                    r.compiled());
+            // Visible cases first: /tmp outlives a case, and the student sees the output of visible ones, so a
+            // hidden stdin must never be read before them.
+            List<TestCase> cases = assignment.getTestCases().stream()
+                    .sorted(java.util.Comparator.comparing(TestCase::hidden)).toList();
+            List<SandboxResult> results = sandbox.run(submission.getFiles(), cases.stream().map(TestCase::stdin).toList());
+            List<TestResult> tests = TestComparator.compare(cases, results);
+            String statement = assignment.getTitle() + "\n\n" + assignment.getDescription();
+            AiReview review = ai.review(statement, submission.getFiles(), assignment.getRubric(), tests);
+            Report report = Grader.grade(assignment.getTestsWeight(), tests, review);
+            transaction.executeWithoutResult(status -> {
+                if (move(submissionId, SubmissionStatus.GRADED) == 0) {
+                    log.info("Report of submission {} dropped: another worker finished it first", submissionId);
+                    return;
+                }
+                reports.save(submissionId, report);
+            });
+        } catch (RuntimeException e) {
+            log.error("Evaluation of submission {} failed: {}", submissionId, e.toString());
             try {
-                var gradingResult = grading.evaluate(artifact);
-                aiEvaluation.generateFeedback(artifact, gradingResult);
-            } catch (RuntimeException e) {
-                // Optional evaluators must not turn a completed sandbox execution into FAILED.
-                log.warn("Optional evaluation unavailable for submission {}: {}", submissionId,
-                        e.getMessage());
+                move(submissionId, SubmissionStatus.RETRYING);
+            } catch (RuntimeException marking) {
+                e.addSuppressed(marking);
             }
-            SubmissionStatus status = r.compiled() ? SubmissionStatus.COMPILED : SubmissionStatus.COMPILE_ERROR;
-            persist(submission, status, r.exitCode(), r.stdout(), r.stderr(), r.durationMilliseconds());
-        } catch (SandboxException e) {
-            // Infrastructure failure (container/timeout) — controlled FAILED state, never a compile result.
-            log.error("Sandbox failure for submission {}: {}", submissionId, e.getMessage());
-            persist(submission, SubmissionStatus.FAILED, -1, "", "", 0);
+            throw e;
         }
     }
 
-    private void persist(Submission submission, SubmissionStatus status, int exitCode,
-                         String stdout, String stderr, long durationMs) {
-        results.save(new CompilationResult(submission.getId(), status, exitCode, stdout, stderr, durationMs));
-        submission.changeStatus(status);
-        submissions.save(submission);
+    /** Final state after the retries are exhausted; a finished submission is left untouched. */
+    public void markFailed(UUID submissionId) {
+        move(submissionId, SubmissionStatus.FAILED);
+    }
+
+    private int move(UUID submissionId, SubmissionStatus status) {
+        return submissions.transition(submissionId, status, Instant.now());
     }
 }

@@ -7,7 +7,10 @@ import jakarta.persistence.Enumerated;
 import jakarta.persistence.Id;
 import jakarta.persistence.Table;
 import java.time.Instant;
+import java.util.Map;
 import java.util.UUID;
+import org.hibernate.annotations.JdbcTypeCode;
+import org.hibernate.type.SqlTypes;
 
 @Entity
 @Table(name = "submissions")
@@ -22,8 +25,14 @@ public class Submission {
     @Column(name = "student_id")
     private UUID studentId;
 
-    @Column(name = "source_code", nullable = false, columnDefinition = "text")
-    private String sourceCode;
+    /** Project files, from relative path to content. */
+    @JdbcTypeCode(SqlTypes.JSON)
+    @Column(nullable = false)
+    private Map<String, String> files;
+
+    /** True for student submissions: the database allows one in-progress submission per student and assignment. */
+    @Column(nullable = false)
+    private boolean limited;
 
     @Enumerated(EnumType.STRING)
     @Column(nullable = false, length = 20)
@@ -38,23 +47,15 @@ public class Submission {
     protected Submission() {
     }
 
-    public Submission(UUID assignmentId, String sourceCode) {
-        this(assignmentId, null, sourceCode);
-    }
-
-    public Submission(UUID assignmentId, UUID studentId, String sourceCode) {
+    public Submission(UUID assignmentId, UUID studentId, Map<String, String> files, boolean limited) {
         this.id = UUID.randomUUID();
         this.assignmentId = assignmentId;
         this.studentId = studentId;
-        this.sourceCode = sourceCode;
+        this.files = files;
+        this.limited = limited;
         this.status = SubmissionStatus.QUEUED;
         this.createdAt = Instant.now();
         this.updatedAt = this.createdAt;
-    }
-
-    public void changeStatus(SubmissionStatus newStatus) {
-        this.status = newStatus;
-        this.updatedAt = Instant.now();
     }
 
     public UUID getId() {
@@ -69,8 +70,8 @@ public class Submission {
         return studentId;
     }
 
-    public String getSourceCode() {
-        return sourceCode;
+    public Map<String, String> getFiles() {
+        return files;
     }
 
     public SubmissionStatus getStatus() {

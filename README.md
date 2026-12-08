@@ -1,262 +1,105 @@
 # GradeFlow Backend
 
-GradeFlow es una plataforma multi-tenant de evaluación automática de código. Esta rama implementa la **Fase 2: identidad, cursos, matrículas y vinculación segura de entregas** sobre el núcleo asíncrono y sandbox de la Fase 1, conforme a la arquitectura SaaS objetivo descrita en la [Wiki de GitHub](https://github.com/chronischer-zauderer/gradeflow/wiki).
-
-El sistema autentica usuarios con JWT, aplica los roles `ADMIN`, `TEACHER` y `STUDENT`, permite crear cursos, matricular estudiantes mediante códigos de invitación, crear tareas y enviar código Python en JSON. Las entregas continúan procesándose de forma asíncrona mediante RabbitMQ y Docker.
+GradeFlow califica código Python automáticamente. Un docente crea cursos y asignaciones con casos de prueba y rúbrica; un estudiante entrega uno o varios archivos `.py`; un worker los ejecuta en un sandbox, una IA (DeepSeek) evalúa la rúbrica y la API entrega una nota de 0 a 5 con reporte y anotaciones por línea.
 
 ## Estado actual
 
-Implementado:
+El backend del MVP está completo y listo para desplegarse en Railway:
 
-- Registro y login con BCrypt y JWT stateless.
-- Cursos, matrículas y tareas con aislamiento por usuario y curso.
-- API REST protegida para registrar y consultar entregas.
-- Vinculación de cada submission con su estudiante autenticado.
-- Persistencia en PostgreSQL mediante JPA y Flyway.
-- Procesamiento asíncrono con RabbitMQ y `app-worker`.
-- Ejecución de Python 3.12 en Docker sin red y con usuario no privilegiado.
-- Límites de tiempo, salida, memoria, swap, CPU, procesos y escritura del sandbox.
-- Pruebas unitarias, de integración con Testcontainers y del sandbox real cuando la imagen está disponible.
+- Registro y login con JWT; roles `ADMIN`, `TEACHER` y `STUDENT`. Los docentes se registran con un código de docente.
+- Cursos con código de invitación, matrículas y asignaciones con casos de prueba (visibles y ocultos), rúbrica y peso de las pruebas.
+- Entregas de varios archivos, una en curso por estudiante y asignación; lista paginada con la nota final.
+- Evaluación asíncrona (RabbitMQ y `app-worker`): sandbox Docker en local o VMs de Railway en producción, revisión por IA, nota y reporte con anotaciones. Reintentos, cola de mensajes fallidos y reencolado por el docente.
+- Reporte en caché (Redis, opcional), errores `application/problem+json` y CORS configurable.
 
-Fuera del alcance actual:
-
-- Casos de prueba, calificación por rúbrica y reportes.
-- Evaluación mediante IA y detección de plagio.
-- Frontend, subida de archivos, almacenamiento externo y múltiples lenguajes.
-- Despliegue productivo y escalabilidad horizontal.
+Fuera del alcance: otros lenguajes, ZIP o repositorios Git, detección de plagio, rate limiting, SSE y refresh tokens ([lista completa](docs/frontend-integration.md#10-lo-que-el-backend-no-hace)). El frontend no está en este repositorio.
 
 ## Requisitos
 
-- Java 21. El proyecto declara un Gradle Toolchain 21; configura `JAVA_HOME` a un JDK 21 si tu entorno tiene varias versiones.
-- Docker Engine o Docker Desktop con Docker Compose.
-- Git.
-- GNU Make es opcional; también se puede usar directamente `gradlew`.
+- Java 21 (el proyecto declara un Gradle Toolchain 21; configura `JAVA_HOME` si tienes varias versiones).
+- Docker Engine o Docker Desktop con Compose.
+- Git. GNU Make es opcional: también sirve `./gradlew`.
 
-Verifica el entorno con:
-
-```bash
-java -version
-docker version
-```
-
-## Instalación rápida
-
-Clona el repositorio mediante SSH o HTTPS:
+## Inicio rápido en local
 
 ```bash
-git clone git@github.com:chronischer-zauderer/gradeflow.git
-# o
 git clone https://github.com/chronischer-zauderer/gradeflow.git
 cd gradeflow
-cp .env.example .env
-```
-
-En PowerShell:
-
-```powershell
-Copy-Item .env.example .env
-```
-
-Inicia PostgreSQL y RabbitMQ:
-
-```bash
-make infra-up
-# alternativa: docker compose --env-file .env -f infra/docker-compose.yml up -d
-```
-
-Construye la imagen del sandbox:
-
-```bash
+cp .env.example .env                                   # PowerShell: Copy-Item .env.example .env
+make infra-up                                          # PostgreSQL, RabbitMQ y Redis
 docker build -t gradeflow-python-sandbox infra/sandbox-image/python
+make api                                               # app-api en http://localhost:8080
+make worker                                            # app-worker; exige DEEPSEEK_API_KEY en .env
 ```
 
-Compila el proyecto:
+`make infra-up` usa los valores por defecto; si cambiaste puertos o credenciales en `.env`, usa `docker compose --env-file .env -f infra/docker-compose.yml up -d`. Sin `make`, ejecuta `./gradlew :app-api:bootRun` y `./gradlew :app-worker:bootRun`.
+
+Comprueba la instancia completa con la prueba de humo (necesita `bash`, `curl` y `jq`); imprime `OK` si todo pasa:
 
 ```bash
-./gradlew clean build
-# Windows: .\gradlew.bat clean build
-# alternativa: make build
+read -rs -p 'TEACHER_SIGNUP_CODE: ' TEACHER_SIGNUP_CODE && echo   # no queda en el historial
+export TEACHER_SIGNUP_CODE
+bash scripts/smoke.sh http://localhost:8080
 ```
 
-Ejecuta cada aplicación en una terminal separada:
+## Variables de entorno
 
-```bash
-make api       # app-api en http://localhost:8080
-make worker    # app-worker, consumidor de RabbitMQ
-```
+Se leen del entorno o de `../.env`. [`.env.example`](.env.example) trae los valores locales completos, incluidos los puertos del Compose. En producción las define Railway ([guía](docs/deploy-railway.md)).
 
-## Arquitectura
+| Variable | Usada por | Por defecto | Descripción |
+|---|---|---|---|
+| `JWT_SECRET` | api | **obligatoria** | Secreto HMAC de al menos 32 bytes. Sin ella la API no arranca. |
+| `TEACHER_SIGNUP_CODE` | api | **obligatoria** | Código que los docentes envían como `teacherCode` al registrarse. Vacío: nadie puede registrarse como docente. |
+| `JWT_EXPIRATION_MS` | api | `86400000` | Vigencia del token (24 h). |
+| `CORS_ALLOWED_ORIGINS` | api | `http://localhost:3000` | Orígenes del frontend, separados por comas. |
+| `PORT` / `SERVER_PORT` | api | `8080` | Puerto HTTP. Railway define `PORT`. |
+| `SPRING_DATASOURCE_URL`, `_USERNAME`, `_PASSWORD` | api, worker | PostgreSQL local | Base de datos. Solo la API migra con Flyway. |
+| `RABBITMQ_HOST`, `_PORT`, `_USER`, `_PASSWORD` | api, worker | RabbitMQ local | Cola de evaluaciones. |
+| `REDIS_URL` | api | `redis://localhost:6379` | Caché de reportes; sin Redis la API sigue funcionando. |
+| `DEEPSEEK_API_KEY` | worker | **obligatoria** | Clave de DeepSeek. Sin ella el worker no arranca. |
+| `DEEPSEEK_MODEL`, `DEEPSEEK_BASE_URL` | worker | `deepseek-flash`, `https://api.deepseek.com` | Modelo y endpoint de la IA. |
+| `WORKER_CONCURRENCY` | worker | `2` | Evaluaciones simultáneas. |
+| `SANDBOX_PROVIDER` | worker | `docker` | `docker` (local, CI) o `railway` (producción). |
+| `RAILWAY_SANDBOX_TOKEN`, `RAILWAY_ENVIRONMENT_ID` | worker | vacías | Obligatorias con `SANDBOX_PROVIDER=railway`. |
+| `SANDBOX_*` | worker | ver `.env.example` | Imagen y límites del sandbox: 5 s por caso, 50 s por entrega, 256 MB, 0.5 CPU, 64 procesos. |
 
-El backend es un monolito modular con dos procesos desplegables:
+## Más información
 
-```text
-Cliente -> app-api -> PostgreSQL
-                  -> RabbitMQ -> app-worker -> sandbox Docker
-```
+- Arquitectura y flujo de una evaluación: [docs/architecture.md](docs/architecture.md).
+- Cómo construir el frontend: [docs/frontend-integration.md](docs/frontend-integration.md), con el contrato en [api-contract/openapi.yaml](api-contract/openapi.yaml).
+- Despliegue en Railway: [docs/deploy-railway.md](docs/deploy-railway.md).
 
-Módulos actuales:
-
-| Módulo | Responsabilidad |
-|---|---|
-| `shared-kernel` | Tipos compartidos, cola y contratos SPI. |
-| `identity` | Usuarios, roles, BCrypt y emisión/validación de JWT. |
-| `assignments` | Cursos, matrículas, tareas y reglas de acceso. |
-| `submissions` | Entregas, estados, resultados y autorización por matrícula/propiedad. |
-| `sandbox-execution` | Puerto y adaptador Docker para ejecutar Python. |
-| `evaluation-orchestrator` | Coordina sandbox, grading y feedback. |
-| `app-api` | API HTTP, Flyway y publicación en RabbitMQ. |
-| `app-worker` | Consumo de mensajes y procesamiento asíncrono. |
-
-`grading`, `ai-evaluation` y `plagiarism` están preparados para fases posteriores. `grading` y `ai-evaluation` proporcionan fallbacks no-op mediante puertos compartidos.
-
-## Sandbox y configuración
-
-El worker ejecuta el código Python con `exec` dentro de un contenedor efímero. El comando mantiene `--network none`, usuario `10001`, timeout y truncamiento de salida, y añade:
-
-| Propiedad | Variable | Valor por defecto |
-|---|---|---:|
-| Imagen | `SANDBOX_IMAGE` | `gradeflow-python-sandbox` |
-| Timeout | `SANDBOX_TIMEOUT_SECONDS` | `10` s |
-| Salida máxima | `SANDBOX_MAX_OUTPUT_BYTES` | `65536` bytes |
-| Memoria | `SANDBOX_MEMORY` | `256m` |
-| Memoria + swap | `SANDBOX_MEMORY_SWAP` | `256m` |
-| CPU | `SANDBOX_CPUS` | `0.5` |
-| Procesos | `SANDBOX_PIDS_LIMIT` | `64` |
-| Solo lectura | `SANDBOX_READ_ONLY` | `true` |
-| Temporal | `SANDBOX_TMPFS` | `/tmp:rw,noexec,nosuid,size=64m` |
-
-Estos valores son adecuados para desarrollo local y deben revisarse antes de producción.
-
-## Infraestructura local
-
-| Servicio | Puerto | Credenciales por defecto |
-|---|---:|---|
-| PostgreSQL | `5432` | base/usuario/contraseña: `autograder` |
-| RabbitMQ AMQP | `5672` | usuario/contraseña: `autograder` |
-| RabbitMQ Management | `15672` | usuario/contraseña: `autograder` |
-| API | `8080` | JWT Bearer en `/api/v1/**`, excepto `/api/v1/auth/**` |
-
-Variables de seguridad:
-
-| Variable | Valor local | Uso |
-|---|---|---|
-| `JWT_SECRET` | `gradeflow-local-development-secret-change-me-32` | Secreto HMAC de al menos 256 bits. |
-| `JWT_EXPIRATION_MS` | `86400000` | Vigencia del token en milisegundos. |
-| `TEACHER_SIGNUP_CODE` | `gradeflow-local-teacher-code` | Obligatorio. Código que debe enviarse como `teacherCode` para registrarse como profesor; si está vacío, nadie puede registrarse como profesor. |
-| `CORS_ALLOWED_ORIGINS` | `http://localhost:3000` | Orígenes permitidos, separados por comas. Opcional. |
-
-`JWT_SECRET` y `TEACHER_SIGNUP_CODE` son obligatorios: sin ellos la API no arranca. Si ya tienes un `.env` anterior, añade `TEACHER_SIGNUP_CODE` (cópialo de `.env.example`).
-
-Comprueba el estado con:
-
-```bash
-docker compose --env-file .env -f infra/docker-compose.yml ps
-```
-
-La consola de RabbitMQ está disponible en `http://localhost:15672`.
-
-## API activa
-
-La migración de Flyway conserva una asignación demo histórica con el identificador `11111111-1111-1111-1111-111111111111`. Esa asignación no pertenece a un curso y se mantiene solo para compatibilidad con datos de Fase 1; las submissions nuevas de estudiantes deben usar una tarea creada dentro de un curso.
-
-Registrar un profesor y guardar su token:
-
-```bash
-TEACHER_TOKEN=$(curl -s -X POST http://localhost:8080/api/v1/auth/register \
-  -H 'Content-Type: application/json' \
-  -d '{"email":"teacher@example.com","password":"Password123!","fullName":"Teacher One","role":"TEACHER","teacherCode":"gradeflow-local-teacher-code"}' | jq -r .accessToken)
-```
-
-Crear un curso:
-
-```bash
-curl -X POST http://localhost:8080/api/v1/courses \
-  -H "Authorization: Bearer $TEACHER_TOKEN" \
-  -H 'Content-Type: application/json' \
-  -d '{"name":"Algorithms","description":"Core"}'
-```
-
-La respuesta contiene `id` e `inviteCode`. Un estudiante debe registrarse, usar `POST /api/v1/courses/join` con ese código y crear una tarea como profesor antes de enviar una entrega.
-
-Crear una tarea dentro del curso:
-
-```bash
-curl -X POST http://localhost:8080/api/v1/courses/<courseId>/assignments \
-  -H "Authorization: Bearer $TEACHER_TOKEN" \
-  -H 'Content-Type: application/json' \
-  -d '{"title":"Exercise 1","description":"Python exercise","language":"PYTHON"}'
-```
-
-El response contiene el `assignmentId` que debe utilizarse en el siguiente request.
-
-Registrar una entrega autenticada:
-
-```bash
-curl -X POST http://localhost:8080/api/v1/assignments/<assignmentId>/submissions \
-  -H "Authorization: Bearer $STUDENT_TOKEN" \
-  -H 'Content-Type: application/json' \
-  -d '{"sourceCode":"print(\"Hola GradeFlow\")"}'
-```
-
-Respuesta: `202 Accepted` con `submissionId` y estado `QUEUED`.
-
-Consultar una entrega:
-
-```bash
-curl -H "Authorization: Bearer $STUDENT_TOKEN" http://localhost:8080/api/v1/submissions/<submissionId>
-```
-
-Estados: `QUEUED`, `RUNNING`, `COMPILED`, `COMPILE_ERROR` y `FAILED`. El contrato completo está en [api-contract/openapi.yaml](api-contract/openapi.yaml) y la guía de integración en [docs/frontend-integration.md](docs/frontend-integration.md).
-
-## Comandos
+## Comandos y pruebas
 
 | Comando | Acción |
 |---|---|
-| `make build` | Compila todo el backend. |
-| `make clean` | Elimina salidas de Gradle. |
-| `make test` | Ejecuta todas las pruebas. |
-| `make assemble` | Ensambla los artefactos sin ejecutar pruebas. |
-| `make api` | Ejecuta `app-api`. |
-| `make worker` | Ejecuta `app-worker`. |
-| `make infra-up` | Inicia PostgreSQL y RabbitMQ. |
-| `make infra-down` | Detiene los servicios sin borrar volúmenes. |
+| `make build` | Compila y prueba todo el backend. |
+| `make test` | Ejecuta las pruebas. |
+| `make assemble` | Ensambla los artefactos sin pruebas. |
+| `make api`, `make worker` | Ejecuta `app-api` o `app-worker`. |
+| `make infra-up`, `make infra-down` | Inicia o detiene PostgreSQL, RabbitMQ y Redis (sin borrar volúmenes). |
 
-## Pruebas
+Las pruebas de integración usan Testcontainers y necesitan Docker; las del sandbox real se omiten si falta la imagen `gradeflow-python-sandbox`. Para una prueba focalizada: `./gradlew :sandbox-execution:test`.
 
-```bash
-./gradlew clean test
-```
-
-Las pruebas con Testcontainers requieren Docker. La prueba del sandbox real se omite si la imagen `gradeflow-python-sandbox` no está disponible. Para una prueba focalizada:
-
-```bash
-./gradlew :sandbox-execution:test
-./gradlew :evaluation-orchestrator:test
-```
-
-## Troubleshooting
+## Problemas frecuentes
 
 - **Java incorrecto:** configura `JAVA_HOME` a un JDK 21 y confirma con `java -version`.
-- **No conecta a PostgreSQL o RabbitMQ:** ejecuta `docker compose --env-file .env -f infra/docker-compose.yml ps` y espera los healthchecks.
-- **El worker no procesa:** confirma que `make worker` está ejecutándose y revisa RabbitMQ Management.
-- **`401 Unauthorized`:** falta `Authorization: Bearer <token>` o el JWT expiró.
-- **`403 Forbidden`:** el rol, curso, matrícula o propiedad de la entrega no permite la operación.
-- **`409 Conflict`:** el correo ya existe o el estudiante ya está matriculado.
-- **Falta la imagen del sandbox:** ejecuta de nuevo `docker build -t gradeflow-python-sandbox infra/sandbox-image/python`.
-- **Puerto ocupado:** cambia `POSTGRES_PORT`, `RABBITMQ_PORT`, `RABBITMQ_MANAGEMENT_PORT` o `SERVER_PORT` en `.env`.
-- **Datos locales obsoletos:** `docker compose --env-file .env -f infra/docker-compose.yml down -v` elimina también los volúmenes.
+- **No conecta a PostgreSQL, RabbitMQ o Redis:** `docker compose --env-file .env -f infra/docker-compose.yml ps` y espera los healthchecks.
+- **El worker no procesa:** confirma que `make worker` corre y revisa RabbitMQ en `http://localhost:15672`. Los mensajes fallidos van a la cola `submissions.evaluate.dlq`; el docente reencola la entrega con `POST /api/v1/submissions/{id}/retry`.
+- **El navegador dice *blocked by CORS policy*:** añade el origen del frontend a `CORS_ALLOWED_ORIGINS`.
+- **Puerto ocupado:** cambia `POSTGRES_PORT`, `RABBITMQ_PORT`, `RABBITMQ_MANAGEMENT_PORT`, `REDIS_PORT` o `SERVER_PORT` en `.env`.
+- **Datos locales obsoletos:** `docker compose --env-file .env -f infra/docker-compose.yml down -v` también borra los volúmenes.
 
 ## Documentación
 
-- [Arquitectura actual](docs/architecture.md)
-- [Especificación de la Fase 1](docs/Fase1.md)
-- [Integración frontend](docs/frontend-integration.md)
+- [Arquitectura](docs/architecture.md)
+- [Integración con el frontend](docs/frontend-integration.md)
 - [Contrato OpenAPI](api-contract/openapi.yaml)
+- [Despliegue en Railway](docs/deploy-railway.md)
+- [Diseño del backend MVP](docs/superpowers/specs/2026-12-08-backend-mvp-design.md)
 - [Decisiones arquitectónicas](docs/adr)
 - [Wiki de GitHub](https://github.com/chronischer-zauderer/gradeflow/wiki)
-- [Reporte de cambios Fase 1 y SPI](docs/REPORTE_CAMBIOS_FASE1_SPI.md)
-- [Reporte de cambios Fase 2](docs/REPORTE_CAMBIOS_FASE2_IDENTITY_COURSES.md)
-- [Guía de pruebas dentro de Docker](docs/GUIA_EJECUCION_PRUEBAS_DOCKER.md)
+- Histórico: [Fase 1](docs/Fase1.md), [reporte Fase 1](docs/REPORTE_CAMBIOS_FASE1_SPI.md) y [reporte Fase 2](docs/REPORTE_CAMBIOS_FASE2_IDENTITY_COURSES.md)
 
 ## Licencia
 
