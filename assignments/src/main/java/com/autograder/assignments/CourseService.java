@@ -3,10 +3,15 @@ package com.autograder.assignments;
 import com.autograder.shared.AuthenticatedUser;
 import com.autograder.shared.BusinessException;
 import com.autograder.shared.UserRole;
+import com.autograder.shared.contracts.Criterion;
+import com.autograder.shared.contracts.TestCase;
+import java.nio.charset.StandardCharsets;
 import java.security.SecureRandom;
 import java.time.Instant;
 import java.util.ArrayList;
 import java.util.List;
+import java.util.HashSet;
+import java.util.Set;
 import java.util.UUID;
 import org.springframework.stereotype.Service;
 import org.springframework.transaction.annotation.Transactional;
@@ -15,6 +20,9 @@ import org.springframework.transaction.annotation.Transactional;
 public class CourseService {
 
     private static final char[] CODE_CHARS = "ABCDEFGHJKLMNPQRSTUVWXYZ23456789".toCharArray();
+    private static final int MAX_TEST_CASES = 20;
+    private static final int MAX_CRITERIA = 10;
+    private static final int MAX_TEXT_BYTES = 16 * 1024;
     private final SecureRandom random = new SecureRandom();
     private final CourseRepository courses;
     private final CourseEnrollmentRepository enrollments;
@@ -69,11 +77,11 @@ public class CourseService {
 
     @Transactional
     public Assignment createAssignment(AuthenticatedUser user, UUID courseId, String title,
-                                       String description, String language, java.time.Instant dueDate) {
-        Course course = course(courseId);
-        if (user.role() != UserRole.ADMIN &&
-                (user.role() != UserRole.TEACHER || !course.getTeacherId().equals(user.userId()))) {
-            throw new BusinessException(403, "Only the course teacher or an admin may create assignments");
+                                       String description, String language, java.time.Instant dueDate,
+                                       Integer testsWeight) {
+        requireCourseTeacher(user, courseId);
+        if (testsWeight != null && (testsWeight < 0 || testsWeight > 100)) {
+            throw new BusinessException(400, "testsWeight must be between 0 and 100");
         }
         if (title == null || title.isBlank()) {
             throw new BusinessException(400, "Assignment title must not be empty");
@@ -82,8 +90,111 @@ public class CourseService {
         if (!"PYTHON".equals(selectedLanguage)) {
             throw new BusinessException(400, "Unsupported language: " + selectedLanguage);
         }
-        return assignments.save(new Assignment(UUID.randomUUID(), courseId, title.trim(),
-                description == null ? "" : description, selectedLanguage, dueDate, Instant.now()));
+        Assignment assignment = new Assignment(UUID.randomUUID(), courseId, title.trim(),
+                description == null ? "" : description, selectedLanguage, dueDate, Instant.now());
+        if (testsWeight != null) {
+            assignment.setTestsWeight(testsWeight);
+        }
+        return assignments.save(assignment);
+    }
+
+    @Transactional(readOnly = true)
+    public Assignment assignment(AuthenticatedUser user, UUID assignmentId) {
+        Assignment assignment = findAssignment(assignmentId);
+        // Historical assignments without a course are visible to admins only.
+        boolean allowed = assignment.getCourseId() == null
+                ? user.role() == UserRole.ADMIN
+                : canAccessCourse(user, course(assignment.getCourseId()));
+        if (!allowed) {
+            throw new BusinessException(403, "You do not have access to this assignment");
+        }
+        return assignment;
+    }
+
+    @Transactional
+    public Assignment setTestCases(AuthenticatedUser user, UUID assignmentId, List<TestCase> items) {
+        Assignment assignment = editableAssignment(user, assignmentId);
+        requireItems(items, MAX_TEST_CASES, "test cases");
+        List<TestCase> clean = new ArrayList<>();
+        Set<String> names = new HashSet<>();
+        for (TestCase item : items) {
+            String name = item.name() == null ? "" : item.name().trim();
+            if (name.isEmpty() || !names.add(name)) {
+                throw new BusinessException(400, "Test case names must be non-blank and unique");
+            }
+            String stdin = item.stdin() == null ? "" : item.stdin();
+            String expected = item.expectedOutput() == null ? "" : item.expectedOutput();
+            requireText(name, 255, "Test case name");
+            requireText(stdin, MAX_TEXT_BYTES, "stdin");
+            requireText(expected, MAX_TEXT_BYTES, "expectedOutput");
+            clean.add(new TestCase(name, stdin, expected, item.hidden()));
+        }
+        assignment.setTestCases(clean);
+        return assignment;
+    }
+
+    @Transactional
+    public Assignment setRubric(AuthenticatedUser user, UUID assignmentId, List<Criterion> items) {
+        Assignment assignment = editableAssignment(user, assignmentId);
+        requireItems(items, MAX_CRITERIA, "criteria");
+        List<Criterion> clean = new ArrayList<>();
+        Set<String> names = new HashSet<>();
+        for (Criterion item : items) {
+            String name = item.name() == null ? "" : item.name().trim();
+            if (name.isEmpty() || !names.add(name.toLowerCase())) {
+                throw new BusinessException(400, "Criterion names must be non-blank and unique");
+            }
+            if (item.maxScore() <= 0) {
+                throw new BusinessException(400, "Criterion maxScore must be positive");
+            }
+            String description = item.description() == null ? "" : item.description();
+            requireText(name, 255, "Criterion name");
+            requireText(description, MAX_TEXT_BYTES, "Criterion description");
+            clean.add(new Criterion(name, description, item.maxScore()));
+        }
+        assignment.setRubric(clean);
+        return assignment;
+    }
+
+    private Assignment editableAssignment(AuthenticatedUser user, UUID assignmentId) {
+        Assignment assignment = findAssignment(assignmentId);
+        if (assignment.getCourseId() == null) {
+            requireRole(user, UserRole.ADMIN);
+        } else {
+            requireCourseTeacher(user, assignment.getCourseId());
+        }
+        return assignment;
+    }
+
+    private Assignment findAssignment(UUID assignmentId) {
+        return assignments.findById(assignmentId)
+                .orElseThrow(() -> new BusinessException(404, "Assignment not found"));
+    }
+
+    private void requireCourseTeacher(AuthenticatedUser user, UUID courseId) {
+        Course course = course(courseId);
+        if (user.role() != UserRole.ADMIN &&
+                (user.role() != UserRole.TEACHER || !course.getTeacherId().equals(user.userId()))) {
+            throw new BusinessException(403, "Only the course teacher or an admin may manage assignments");
+        }
+    }
+
+    private static void requireItems(List<?> items, int max, String what) {
+        if (items == null || items.stream().anyMatch(java.util.Objects::isNull)) {
+            throw new BusinessException(400, "Invalid " + what + " list");
+        }
+        if (items.size() > max) {
+            throw new BusinessException(400, "At most " + max + " " + what + " are allowed");
+        }
+    }
+
+    private static void requireText(String text, int maxBytes, String field) {
+        if (text.indexOf('\u0000') >= 0) {
+            throw new BusinessException(400, field + " must not contain NUL characters");
+        }
+        if (text.getBytes(StandardCharsets.UTF_8).length > maxBytes) {
+            throw new BusinessException(400, field + " exceeds " + maxBytes + " bytes");
+        }
     }
 
     @Transactional(readOnly = true)

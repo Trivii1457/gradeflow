@@ -142,6 +142,10 @@ Variables de seguridad:
 |---|---|---|
 | `JWT_SECRET` | `gradeflow-local-development-secret-change-me-32` | Secreto HMAC de al menos 256 bits. |
 | `JWT_EXPIRATION_MS` | `86400000` | Vigencia del token en milisegundos. |
+| `TEACHER_SIGNUP_CODE` | `gradeflow-local-teacher-code` | Obligatorio. Código que debe enviarse como `teacherCode` para registrarse como profesor; si está vacío, nadie puede registrarse como profesor. |
+| `CORS_ALLOWED_ORIGINS` | `http://localhost:3000` | Orígenes permitidos, separados por comas. Opcional. |
+
+`JWT_SECRET` y `TEACHER_SIGNUP_CODE` son obligatorios: sin ellos la API no arranca. Si ya tienes un `.env` anterior, añade `TEACHER_SIGNUP_CODE` (cópialo de `.env.example`).
 
 Comprueba el estado con:
 
@@ -160,7 +164,7 @@ Registrar un profesor y guardar su token:
 ```bash
 TEACHER_TOKEN=$(curl -s -X POST http://localhost:8080/api/v1/auth/register \
   -H 'Content-Type: application/json' \
-  -d '{"email":"teacher@example.com","password":"Password123!","fullName":"Teacher One","role":"TEACHER"}' | jq -r .accessToken)
+  -d '{"email":"teacher@example.com","password":"Password123!","fullName":"Teacher One","role":"TEACHER","teacherCode":"gradeflow-local-teacher-code"}' | jq -r .accessToken)
 ```
 
 Crear un curso:

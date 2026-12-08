@@ -2,7 +2,10 @@ openapi: 3.0.3
 info:
   title: GradeFlow API
   version: 0.2.0
-  description: Fase 2 - identidad, cursos, matrículas y submissions protegidas.
+  description: >-
+    Fase 2 - identidad, cursos, matrículas y submissions protegidas.
+    Excepción: una petición CORS de un origen no permitido recibe 403 en texto plano
+    (no problem+json) y sin cabecera Access-Control-Allow-Origin; el navegador no expone ese cuerpo a la página.
 servers:
   - url: http://localhost:8080
     description: Desarrollo local
@@ -26,6 +29,7 @@ paths:
             application/json:
               schema: { $ref: '#/components/schemas/AuthResponse' }
         '400': { $ref: '#/components/responses/BadRequest' }
+        '403': { $ref: '#/components/responses/Forbidden' }
         '409': { $ref: '#/components/responses/Conflict' }
   /api/v1/auth/login:
     post:
@@ -44,6 +48,23 @@ paths:
             application/json:
               schema: { $ref: '#/components/schemas/AuthResponse' }
         '400': { $ref: '#/components/responses/BadRequest' }
+        '401': { $ref: '#/components/responses/Unauthorized' }
+  /api/v1/me:
+    get:
+      tags: [Auth]
+      summary: Identidad del token actual
+      responses:
+        '200':
+          description: Datos tomados del token.
+          content:
+            application/json:
+              schema:
+                type: object
+                required: [id, email, role]
+                properties:
+                  id: { type: string, format: uuid }
+                  email: { type: string, format: email }
+                  role: { type: string, enum: [ADMIN, TEACHER, STUDENT] }
         '401': { $ref: '#/components/responses/Unauthorized' }
   /api/v1/courses:
     post:
@@ -127,6 +148,69 @@ paths:
         '401': { $ref: '#/components/responses/Unauthorized' }
         '403': { $ref: '#/components/responses/Forbidden' }
         '404': { $ref: '#/components/responses/NotFound' }
+  /api/v1/assignments/{assignmentId}:
+    parameters:
+      - $ref: '#/components/parameters/AssignmentId'
+    get:
+      tags: [Assignments]
+      summary: Detalle de tarea con casos de prueba y rúbrica
+      responses:
+        '200':
+          description: Detalle de la tarea.
+          content:
+            application/json:
+              schema: { $ref: '#/components/schemas/AssignmentDetail' }
+        '401': { $ref: '#/components/responses/Unauthorized' }
+        '403': { $ref: '#/components/responses/Forbidden' }
+        '404': { $ref: '#/components/responses/NotFound' }
+  /api/v1/assignments/{assignmentId}/test-cases:
+    parameters:
+      - $ref: '#/components/parameters/AssignmentId'
+    put:
+      tags: [Assignments]
+      summary: Reemplaza todos los casos de prueba (máximo 20; vacío es válido)
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              type: array
+              maxItems: 20
+              items: { $ref: '#/components/schemas/TestCase' }
+      responses:
+        '200':
+          description: Detalle de la tarea actualizado.
+          content:
+            application/json:
+              schema: { $ref: '#/components/schemas/AssignmentDetail' }
+        '400': { $ref: '#/components/responses/BadRequest' }
+        '401': { $ref: '#/components/responses/Unauthorized' }
+        '403': { $ref: '#/components/responses/Forbidden' }
+        '404': { $ref: '#/components/responses/NotFound' }
+  /api/v1/assignments/{assignmentId}/rubric:
+    parameters:
+      - $ref: '#/components/parameters/AssignmentId'
+    put:
+      tags: [Assignments]
+      summary: Reemplaza la rúbrica (máximo 10 criterios; vacío es válido)
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              type: array
+              maxItems: 10
+              items: { $ref: '#/components/schemas/Criterion' }
+      responses:
+        '200':
+          description: Detalle de la tarea actualizado.
+          content:
+            application/json:
+              schema: { $ref: '#/components/schemas/AssignmentDetail' }
+        '400': { $ref: '#/components/responses/BadRequest' }
+        '401': { $ref: '#/components/responses/Unauthorized' }
+        '403': { $ref: '#/components/responses/Forbidden' }
+        '404': { $ref: '#/components/responses/NotFound' }
   /api/v1/assignments/{assignmentId}/submissions:
     post:
       tags: [Submissions]
@@ -194,29 +278,29 @@ components:
     BadRequest:
       description: Solicitud inválida.
       content:
-        application/json:
+        application/problem+json:
           schema: { $ref: '#/components/schemas/ErrorResponse' }
     Unauthorized:
       description: Falta un JWT válido.
       content:
-        application/json:
+        application/problem+json:
           schema: { $ref: '#/components/schemas/ErrorResponse' }
           example: { error: Authentication required }
     Forbidden:
       description: El rol o la pertenencia al recurso no permite la operación.
       content:
-        application/json:
+        application/problem+json:
           schema: { $ref: '#/components/schemas/ErrorResponse' }
           example: { error: Access denied }
     NotFound:
       description: Recurso inexistente.
       content:
-        application/json:
+        application/problem+json:
           schema: { $ref: '#/components/schemas/ErrorResponse' }
     Conflict:
       description: Recurso duplicado o matrícula existente.
       content:
-        application/json:
+        application/problem+json:
           schema: { $ref: '#/components/schemas/ErrorResponse' }
   schemas:
     RegisterRequest:
@@ -224,9 +308,10 @@ components:
       required: [email, password, fullName, role]
       properties:
         email: { type: string, format: email }
-        password: { type: string, minLength: 8, format: password }
+        password: { type: string, minLength: 8, maxLength: 72, format: password }
         fullName: { type: string, minLength: 1 }
         role: { type: string, enum: [STUDENT, TEACHER] }
+        teacherCode: { type: string, description: Obligatorio si role es TEACHER. }
     LoginRequest:
       type: object
       required: [email, password]
@@ -283,6 +368,36 @@ components:
         description: { type: string }
         language: { type: string, default: PYTHON, enum: [PYTHON] }
         dueDate: { type: string, format: date-time, nullable: true }
+        testsWeight: { type: integer, minimum: 0, maximum: 100, default: 70, description: Peso de las pruebas en la nota final. }
+    TestCase:
+      type: object
+      required: [name]
+      properties:
+        name: { type: string, description: No vacío y único en la tarea. }
+        stdin: { type: string, maxLength: 16384, default: '' }
+        expectedOutput: { type: string, maxLength: 16384, default: '' }
+        hidden: { type: boolean, default: false }
+    Criterion:
+      type: object
+      required: [name, maxScore]
+      properties:
+        name: { type: string, description: Único sin distinguir mayúsculas ni espacios laterales. }
+        description: { type: string, default: '' }
+        maxScore: { type: integer, minimum: 1 }
+    AssignmentDetail:
+      allOf:
+        - $ref: '#/components/schemas/Assignment'
+        - type: object
+          properties:
+            testCases:
+              type: array
+              maxItems: 20
+              items: { $ref: '#/components/schemas/TestCase' }
+              description: Los estudiantes solo reciben los casos no ocultos.
+            rubric:
+              type: array
+              maxItems: 10
+              items: { $ref: '#/components/schemas/Criterion' }
     Assignment:
       type: object
       properties:
@@ -293,6 +408,8 @@ components:
         language: { type: string, example: PYTHON }
         dueDate: { type: string, format: date-time, nullable: true }
         createdAt: { type: string, format: date-time }
+        testsWeight: { type: integer, minimum: 0, maximum: 100 }
+        ready: { type: boolean, description: Verdadero si tiene casos de prueba y rúbrica. }
     SubmissionRequest:
       type: object
       required: [sourceCode]
@@ -324,6 +441,11 @@ components:
         durationMilliseconds: { type: integer, format: int64 }
     ErrorResponse:
       type: object
-      required: [error]
+      description: RFC 9457 problem details.
+      required: [status, detail]
       properties:
-        error: { type: string }
+        status: { type: integer }
+        detail: { type: string }
+        title: { type: string }
+        type: { type: string }
+        instance: { type: string }

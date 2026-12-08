@@ -6,6 +6,7 @@ import jakarta.validation.Valid;
 import jakarta.validation.constraints.Email;
 import jakarta.validation.constraints.NotBlank;
 import jakarta.validation.constraints.NotNull;
+import jakarta.validation.constraints.Size;
 import org.springframework.http.HttpStatus;
 import org.springframework.http.ResponseEntity;
 import org.springframework.web.bind.annotation.PostMapping;
@@ -25,8 +26,8 @@ public class AuthController {
 
     public record AuthRequest(@Email @NotBlank String email, @NotBlank String password) { }
 
-    public record RegisterRequest(@Email @NotBlank String email, @NotBlank String password,
-                                  @NotBlank String fullName, @NotNull UserRole role) { }
+    public record RegisterRequest(@Email @NotBlank String email, @NotBlank @Size(min = 8, max = 72) String password,
+                                  @NotBlank String fullName, @NotNull UserRole role, String teacherCode) { }
 
     public record AuthResponse(String accessToken, String tokenType, long expiresIn,
                                AuthService.UserView user) { }
@@ -34,7 +35,7 @@ public class AuthController {
     @PostMapping("/register")
     public ResponseEntity<AuthResponse> register(@Valid @RequestBody RegisterRequest request) {
         return ResponseEntity.status(HttpStatus.CREATED).body(response(auth.register(
-                request.email(), request.password(), request.fullName(), request.role())));
+                request.email(), request.password(), request.fullName(), request.role(), request.teacherCode())));
     }
 
     @PostMapping("/login")
