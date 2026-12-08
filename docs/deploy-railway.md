@@ -2,7 +2,7 @@
 
 Guía para desplegar GradeFlow desde el panel de Railway. Servicios: Postgres, Redis, RabbitMQ, `app-api` y `app-worker`. Las dos aplicaciones salen del mismo `Dockerfile`; la variable `APP` elige cuál se construye.
 
-> Los valores entre `<...>` son datos tuyos. La URL de producción de esta guía es un marcador: `https://<DOMINIO-DE-PRODUCCION>`. Sustitúyela por el dominio que genere Railway.
+> Los valores entre `<...>` son datos tuyos. La URL de producción de esta guía es un marcador: `https://<DOMINIO-DE-PRODUCCION>`. Sustitúyela por el dominio que genere Railway. El despliegue actual está en `https://app-api-production-7496eef8.up.railway.app`, desde la rama `feat/backend-mvp` del fork `Trivii1457/gradeflow`.
 
 ## 1. Requisitos previos
 

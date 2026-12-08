@@ -35,7 +35,7 @@ GradeFlow califica código Python automáticamente. Un **docente** crea un curso
 
 | Entorno | URL base |
 |---|---|
-| Producción | `https://PENDIENTE-URL-DE-PRODUCCION` (aún sin dominio: sustitúyela aquí y en `servers` de `openapi.yaml`) |
+| Producción | `https://app-api-production-7496eef8.up.railway.app` |
 | Local | `http://localhost:8080` |
 
 Guarda la URL base en una variable de entorno del frontend; todos los paths empiezan por `/api/v1`. El cuerpo y las respuestas son JSON UTF-8 (`Content-Type: application/json`). `GET /actuator/health` no pide token y responde `{"status":"UP"}`; úsalo para comprobar que el servidor está arriba.

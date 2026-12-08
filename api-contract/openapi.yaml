@@ -27,8 +27,8 @@ info:
 servers:
   - url: http://localhost:8080
     description: 'Desarrollo local'
-  - url: https://PENDIENTE-URL-DE-PRODUCCION
-    description: 'Producción (Railway). Sustituir cuando se conozca el dominio.'
+  - url: https://app-api-production-7496eef8.up.railway.app
+    description: 'Producción (Railway)'
 security:
   - bearerAuth: []
 tags:
