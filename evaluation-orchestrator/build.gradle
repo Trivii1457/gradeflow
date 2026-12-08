@@ -1,0 +1,13 @@
+description = 'Asynchronous evaluation workflow.'
+dependencies {
+    api project(':shared-kernel')
+    api project(':identity')
+    api project(':assignments')
+    api project(':submissions')
+    api project(':sandbox-execution')
+    api project(':ai-evaluation')
+    api project(':grading')
+    api project(':plagiarism')
+    implementation 'org.springframework.boot:spring-boot-starter'
+    testImplementation 'org.springframework.boot:spring-boot-starter-test'
+}

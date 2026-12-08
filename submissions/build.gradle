@@ -1,0 +1,8 @@
+description = 'Submission intake and source storage.'
+dependencies {
+    api project(':shared-kernel')
+    api project(':assignments')
+    api 'org.springframework.boot:spring-boot-starter-data-jpa'
+    implementation 'org.springframework.boot:spring-boot-starter-validation'
+    testImplementation 'org.springframework.boot:spring-boot-starter-test'
+}

@@ -1,0 +1,4 @@
+ALTER TABLE assignments ADD COLUMN test_cases JSONB NOT NULL DEFAULT '[]';
+ALTER TABLE assignments ADD COLUMN rubric JSONB NOT NULL DEFAULT '[]';
+ALTER TABLE assignments ADD COLUMN tests_weight INTEGER NOT NULL DEFAULT 70
+    CHECK (tests_weight BETWEEN 0 AND 100);
