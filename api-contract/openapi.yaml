@@ -930,9 +930,9 @@ components:
         fullName: { type: string, minLength: 1, maxLength: 255 }
     LoginRequest:
       type: object
-      required: [organization, email, password]
+      required: [email, password]
       properties:
-        organization: { type: string, description: 'Slug de la organización.' }
+        organization: { type: string, description: 'Slug de la organización. Opcional: sin él se busca la cuenta por correo; si el mismo correo y contraseña existen en varias organizaciones responde 409 y hay que enviarlo.' }
         email: { type: string, format: email }
         password: { type: string, format: password }
     AuthResponse:
