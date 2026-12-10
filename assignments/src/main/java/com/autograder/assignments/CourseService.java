@@ -1,5 +1,8 @@
 package com.autograder.assignments;
 
+import com.autograder.identity.Organization;
+import com.autograder.identity.OrganizationRepository;
+import com.autograder.identity.Plan;
 import com.autograder.shared.AuthenticatedUser;
 import com.autograder.shared.BusinessException;
 import com.autograder.shared.StoredText;
@@ -28,12 +31,14 @@ public class CourseService {
     private final CourseRepository courses;
     private final CourseEnrollmentRepository enrollments;
     private final AssignmentRepository assignments;
+    private final OrganizationRepository organizations;
 
     public CourseService(CourseRepository courses, CourseEnrollmentRepository enrollments,
-                         AssignmentRepository assignments) {
+                         AssignmentRepository assignments, OrganizationRepository organizations) {
         this.courses = courses;
         this.enrollments = enrollments;
         this.assignments = assignments;
+        this.organizations = organizations;
     }
 
     @Transactional
@@ -42,18 +47,25 @@ public class CourseService {
         if (name == null || name.isBlank()) {
             throw new BusinessException(400, "Course name must not be empty");
         }
+        // The row lock makes concurrent creations in one organization count one after another.
+        Organization organization = organizations.findForUpdateById(user.organizationId()).orElseThrow();
+        Plan plan = organization.getPlan();
+        if (courses.countByOrganizationId(organization.getId()) >= plan.maxCourses()) {
+            throw new BusinessException(402, "Plan " + plan + " allows at most " + plan.maxCourses() + " courses");
+        }
         String code;
         do {
             code = inviteCode();
         } while (courses.existsByInviteCode(code));
-        return courses.save(new Course(UUID.randomUUID(), name.trim(), description == null ? "" : description,
-                code, user.userId(), Instant.now()));
+        return courses.save(new Course(UUID.randomUUID(), user.organizationId(), name.trim(),
+                description == null ? "" : description, code, user.userId(), Instant.now()));
     }
 
     @Transactional(readOnly = true)
     public List<Course> listCourses(AuthenticatedUser user) {
+        requireOrganization(user);
         if (user.role() == UserRole.ADMIN) {
-            return courses.findAll();
+            return courses.findByOrganizationId(user.organizationId());
         }
         if (user.role() == UserRole.TEACHER) {
             return courses.findByTeacherId(user.userId());
@@ -68,12 +80,14 @@ public class CourseService {
     @Transactional
     public CourseEnrollment join(AuthenticatedUser user, String inviteCode) {
         requireRole(user, UserRole.STUDENT);
-        Course course = courses.findByInviteCode(inviteCode == null ? "" : inviteCode.trim().toUpperCase())
+        Course course = courses.findByInviteCodeAndOrganizationId(
+                        inviteCode == null ? "" : inviteCode.trim().toUpperCase(), user.organizationId())
                 .orElseThrow(() -> new BusinessException(404, "Course not found"));
         if (enrollments.existsByCourseIdAndStudentId(course.getId(), user.userId())) {
             throw new BusinessException(409, "Student is already enrolled");
         }
-        return enrollments.save(new CourseEnrollment(UUID.randomUUID(), course.getId(), user.userId(), Instant.now()));
+        return enrollments.save(new CourseEnrollment(UUID.randomUUID(), course.getOrganizationId(), course.getId(),
+                user.userId(), Instant.now()));
     }
 
     @Transactional
@@ -91,7 +105,7 @@ public class CourseService {
         if (!"PYTHON".equals(selectedLanguage)) {
             throw new BusinessException(400, "Unsupported language: " + selectedLanguage);
         }
-        Assignment assignment = new Assignment(UUID.randomUUID(), courseId, title.trim(),
+        Assignment assignment = new Assignment(UUID.randomUUID(), user.organizationId(), courseId, title.trim(),
                 description == null ? "" : description, selectedLanguage, dueDate, Instant.now());
         if (testsWeight != null) {
             assignment.setTestsWeight(testsWeight);
@@ -101,11 +115,11 @@ public class CourseService {
 
     @Transactional(readOnly = true)
     public Assignment assignment(AuthenticatedUser user, UUID assignmentId) {
-        Assignment assignment = findAssignment(assignmentId);
+        Assignment assignment = findAssignment(user, assignmentId);
         // Historical assignments without a course are visible to admins only.
         boolean allowed = assignment.getCourseId() == null
                 ? user.role() == UserRole.ADMIN
-                : canAccessCourse(user, course(assignment.getCourseId()));
+                : canAccessCourse(user, course(user, assignment.getCourseId()));
         if (!allowed) {
             throw new BusinessException(403, "You do not have access to this assignment");
         }
@@ -158,7 +172,7 @@ public class CourseService {
     }
 
     private Assignment editableAssignment(AuthenticatedUser user, UUID assignmentId) {
-        Assignment assignment = findAssignment(assignmentId);
+        Assignment assignment = findAssignment(user, assignmentId);
         if (assignment.getCourseId() == null) {
             requireRole(user, UserRole.ADMIN);
         } else {
@@ -167,13 +181,16 @@ public class CourseService {
         return assignment;
     }
 
-    private Assignment findAssignment(UUID assignmentId) {
+    /** Another organization's assignment is answered as missing, so its existence does not leak. */
+    private Assignment findAssignment(AuthenticatedUser user, UUID assignmentId) {
+        requireOrganization(user);
         return assignments.findById(assignmentId)
+                .filter(assignment -> assignment.getOrganizationId().equals(user.organizationId()))
                 .orElseThrow(() -> new BusinessException(404, "Assignment not found"));
     }
 
     private void requireCourseTeacher(AuthenticatedUser user, UUID courseId) {
-        Course course = course(courseId);
+        Course course = course(user, courseId);
         if (user.role() != UserRole.ADMIN &&
                 (user.role() != UserRole.TEACHER || !course.getTeacherId().equals(user.userId()))) {
             throw new BusinessException(403, "Only the course teacher or an admin may manage assignments");
@@ -200,7 +217,7 @@ public class CourseService {
 
     @Transactional(readOnly = true)
     public List<Assignment> listAssignments(AuthenticatedUser user, UUID courseId) {
-        Course course = course(courseId);
+        Course course = course(user, courseId);
         if (!canAccessCourse(user, course)) {
             throw new BusinessException(403, "You do not have access to this course");
         }
@@ -208,8 +225,18 @@ public class CourseService {
     }
 
     @Transactional(readOnly = true)
-    public Course course(UUID courseId) {
-        return courses.findById(courseId).orElseThrow(() -> new BusinessException(404, "Course not found"));
+    public Course course(AuthenticatedUser user, UUID courseId) {
+        requireOrganization(user);
+        return courses.findById(courseId)
+                .filter(course -> course.getOrganizationId().equals(user.organizationId()))
+                .orElseThrow(() -> new BusinessException(404, "Course not found"));
+    }
+
+    /** Tenant data needs an organization; the platform owner has none. */
+    public static void requireOrganization(AuthenticatedUser user) {
+        if (user.organizationId() == null) {
+            throw new BusinessException(403, "Insufficient permissions");
+        }
     }
 
     @Transactional(readOnly = true)

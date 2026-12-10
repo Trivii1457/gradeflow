@@ -69,6 +69,8 @@ class EvaluationFlowIntegrationTest {
     @Container @ServiceConnection
     static RabbitMQContainer rabbit = new RabbitMQContainer("rabbitmq:3-management-alpine");
 
+    static final UUID ORG = UUID.randomUUID();
+
     static final List<SandboxResult> PASSING = List.of(new SandboxResult(0, "3\n", "", 15, false));
 
     @MockitoBean SandboxExecutor sandbox;
@@ -117,7 +119,7 @@ class EvaluationFlowIntegrationTest {
         awaitStatus(id, SubmissionStatus.GRADED);
         Report old = reports.find(id);
         Report replacement = new Report(new BigDecimal("1.00"), 0, 1, old.tests(), old.rubric(), List.of(), "other");
-        reports.save(id, replacement);
+        reports.save(id, ORG, replacement);
         assertThat(reports.find(id).model()).isEqualTo("other");
         assertThat(reportRepository.findById(id)).isPresent();
     }
@@ -214,7 +216,7 @@ class EvaluationFlowIntegrationTest {
     /** What a second worker would commit while this run is still in the sandbox. */
     private void otherWorkerGrades(UUID id) {
         submissions.transition(id, SubmissionStatus.GRADED, Instant.now());
-        reports.save(id, new Report(new BigDecimal("2.00"), 0, 1, List.of(), List.of(), List.of(), "other-worker"));
+        reports.save(id, ORG, new Report(new BigDecimal("2.00"), 0, 1, List.of(), List.of(), List.of(), "other-worker"));
     }
 
     /** One consumer takes messages in order: once a later submission is graded, earlier ones are done. */
@@ -238,11 +240,11 @@ class EvaluationFlowIntegrationTest {
 
     private UUID createSubmission(Map<String, String> files) {
         UUID assignmentId = UUID.randomUUID();
-        Assignment assignment = new Assignment(assignmentId, null, "demo", "Print 3", "PYTHON", null, Instant.now());
+        Assignment assignment = new Assignment(assignmentId, ORG, null, "demo", "Print 3", "PYTHON", null, Instant.now());
         assignment.getTestCases().add(new TestCase("t", "", "3", false));
         assignment.getRubric().add(new Criterion("Style", "Readable", 5));
         assignments.save(assignment);
-        return submissions.save(new Submission(assignmentId, null, files, false)).getId();
+        return submissions.save(new Submission(ORG, assignmentId, null, files, false)).getId();
     }
 
     private void send(UUID id) {

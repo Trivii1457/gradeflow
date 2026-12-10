@@ -25,7 +25,7 @@ import org.testcontainers.junit.jupiter.Testcontainers;
 @SpringBootTest(webEnvironment = SpringBootTest.WebEnvironment.RANDOM_PORT)
 @TestPropertySource(properties = {
         "security.jwt.secret=test-secret-test-secret-test-secret-0123",
-        "security.teacher-signup-code=test-code"
+        "submissions.max-in-progress-per-organization=3"
 })
 class SubmissionApiIntegrationTest {
 
@@ -100,7 +100,38 @@ class SubmissionApiIntegrationTest {
     @Autowired com.autograder.submissions.SubmissionRepository submissionRepository;
 
     @Test
-    void databaseLimitsStudentsButNotAdminsToOneInProgress() {
+    void adminSecondSubmissionOnSameAssignmentIsConflict() {
+        String[] ctx = courseWithTestCases();
+        String url = "/api/v1/assignments/" + ctx[2] + "/submissions";
+        ResponseEntity<Map> first = rest.exchange(url, HttpMethod.POST, entity(adminToken, files(Map.of("main.py", "x"))),
+                Map.class);
+        assertThat(first.getStatusCode()).isEqualTo(HttpStatus.ACCEPTED);
+        assertThat(isLimited(java.util.UUID.fromString((String) first.getBody().get("submissionId")))).isTrue();
+        ResponseEntity<Map> second = rest.exchange(url, HttpMethod.POST,
+                entity(adminToken, files(Map.of("main.py", "y"))), Map.class);
+        assertThat(second.getStatusCode()).isEqualTo(HttpStatus.CONFLICT);
+        assertThat(second.getBody()).containsEntry("detail", "You already have a submission in progress for this assignment");
+    }
+
+    @Test
+    void organizationAtTheInProgressCapGets429() {
+        String[] ctx = courseWithTestCases();
+        java.util.UUID assignmentId = java.util.UUID.fromString(ctx[2]);
+        java.util.UUID organization = jdbc.queryForObject("select organization_id from assignments where id = ?",
+                java.util.UUID.class, assignmentId);
+        for (int i = 0; i < 3; i++) { // the cap is 3 in this class
+            submissionRepository.saveAndFlush(new com.autograder.submissions.Submission(organization, assignmentId,
+                    null, Map.of("main.py", "x"), false));
+        }
+        ResponseEntity<Map> post = rest.exchange("/api/v1/assignments/" + ctx[2] + "/submissions", HttpMethod.POST,
+                entity(ctx[1], files(Map.of("main.py", "print(1)"))), Map.class);
+        assertThat(post.getStatusCode()).isEqualTo(HttpStatus.TOO_MANY_REQUESTS);
+        assertThat(post.getBody()).containsEntry("detail",
+                "Your organization has too many submissions being evaluated; try again in a few minutes");
+    }
+
+    @Test
+    void databaseLimitsOnlyLimitedRowsToOneInProgress() {
         String[] ctx = courseWithTestCases();
         java.util.UUID assignmentId = java.util.UUID.fromString(ctx[2]);
         String url = "/api/v1/assignments/" + ctx[2] + "/submissions";
@@ -111,14 +142,15 @@ class SubmissionApiIntegrationTest {
 
         // The exists check is bypassed here: only the index can reject the second row.
         java.util.UUID student = viaApi.getStudentId();
+        java.util.UUID organization = viaApi.getOrganizationId();
         org.assertj.core.api.Assertions.assertThatThrownBy(() -> submissionRepository.saveAndFlush(
-                new com.autograder.submissions.Submission(assignmentId, student, Map.of("main.py", "y"), true)))
+                new com.autograder.submissions.Submission(organization, assignmentId, student, Map.of("main.py", "y"), true)))
                 .hasMessageContaining("uq_submissions_in_progress");
 
-        // Admin rows look the same but with limited=false: two QUEUED ones must both be accepted.
+        // Older admin rows were saved with limited=false and stay outside the index: two QUEUED ones are accepted.
         for (int i = 0; i < 2; i++) {
             submissionRepository.saveAndFlush(new com.autograder.submissions.Submission(
-                    assignmentId, student, Map.of("main.py", "z"), false));
+                    organization, assignmentId, student, Map.of("main.py", "z"), false));
         }
     }
 
@@ -224,7 +256,9 @@ class SubmissionApiIntegrationTest {
         String[] ctx = courseWithTestCases();
         String url = "/api/v1/assignments/" + ctx[2] + "/submissions";
         String graded = submit(ctx);
-        reportService.save(java.util.UUID.fromString(graded), new com.autograder.shared.contracts.Report(
+        reportService.save(java.util.UUID.fromString(graded), jdbc.queryForObject(
+                "select organization_id from submissions where id = ?::uuid", java.util.UUID.class, graded),
+                new com.autograder.shared.contracts.Report(
                 new java.math.BigDecimal("4.25"), 1, 1, java.util.List.of(), java.util.List.of(),
                 java.util.List.of(), "m"));
         setStatus(graded, "GRADED", java.time.Instant.now());
@@ -252,12 +286,15 @@ class SubmissionApiIntegrationTest {
         java.util.UUID assignmentId = java.util.UUID.fromString(ctx[2]);
         java.util.UUID student = java.util.UUID.fromString((String) ((Map) rest.exchange("/api/v1/me",
                 HttpMethod.GET, entity(ctx[1], null), Map.class).getBody()).get("id"));
+        java.util.UUID organization = jdbc.queryForObject("select organization_id from assignments where id = ?",
+                java.util.UUID.class, assignmentId);
         java.time.Instant base = java.time.Instant.now().minusSeconds(100);
         // Ten rows tie on created_at and are inserted in descending id order, so only the id tiebreaker can
         // put them in ascending order.
         java.util.List<com.autograder.submissions.Submission> tied = new java.util.ArrayList<>();
         for (int i = 0; i < 10; i++) {
-            tied.add(new com.autograder.submissions.Submission(assignmentId, student, Map.of("main.py", "x"), false));
+            tied.add(new com.autograder.submissions.Submission(organization, assignmentId, student,
+                    Map.of("main.py", "x"), false));
         }
         tied.sort(java.util.Comparator.comparing((com.autograder.submissions.Submission r) -> r.getId().toString())
                 .reversed());
@@ -269,7 +306,7 @@ class SubmissionApiIntegrationTest {
             expected.add(0, row.getId().toString());
         }
         var newest = submissionRepository.saveAndFlush(new com.autograder.submissions.Submission(
-                assignmentId, student, Map.of("main.py", "x"), false));
+                organization, assignmentId, student, Map.of("main.py", "x"), false));
         expected.add(0, newest.getId().toString());
         java.util.List<String> actual = ((java.util.List<?>) rest.exchange("/api/v1/assignments/" + ctx[2]
                 + "/submissions", HttpMethod.GET, entity(ctx[0], null), Map.class).getBody().get("items")).stream()
@@ -359,7 +396,8 @@ class SubmissionApiIntegrationTest {
     @Test
     void shortPasswordIsRejected() {
         ResponseEntity<Map> response = rest.postForEntity("/api/v1/auth/register",
-                Map.of("email", "short@example.com", "password", "1234567", "fullName", "Short", "role", "STUDENT"),
+                Map.of("organization", organization(), "email", "short@example.com", "password", "1234567",
+                        "fullName", "Short", "role", "STUDENT"),
                 Map.class);
         assertThat(response.getStatusCode()).isEqualTo(HttpStatus.BAD_REQUEST);
         assertThat((String) response.getBody().get("detail")).contains("password");
@@ -370,8 +408,8 @@ class SubmissionApiIntegrationTest {
         HttpHeaders headers = new HttpHeaders();
         headers.setContentType(MediaType.APPLICATION_JSON);
         headers.set(HttpHeaders.ACCEPT_LANGUAGE, "es-CO,es;q=0.9");
-        Map body = rest.exchange("/api/v1/auth/register", HttpMethod.POST, new HttpEntity<>(Map.of("email", "es@example.com",
-                "password", "short", "fullName", "Es", "role", "STUDENT"), headers), Map.class).getBody();
+        Map body = rest.exchange("/api/v1/auth/register", HttpMethod.POST, new HttpEntity<>(Map.of("organization", organization(),
+                "email", "es@example.com", "password", "short", "fullName", "Es", "role", "STUDENT"), headers), Map.class).getBody();
         assertThat(body).containsEntry("detail", "password: size must be between 8 and 72");
     }
 
@@ -379,7 +417,7 @@ class SubmissionApiIntegrationTest {
     void valuesThatDoNotFitAre400() {
         String[] ctx = courseWithTestCases();
         String tooLong = "x".repeat(256);
-        Map<String, Object> user = Map.of("email", "fit@example.com", "password", "password123", "fullName", "F", "role", "STUDENT");
+        Map<String, Object> user = Map.of("organization", organization(), "email", "fit@example.com", "password", "password123", "fullName", "F", "role", "STUDENT");
         Map<String, Object> longPassword = new java.util.HashMap<>(user);
         longPassword.put("password", "ñ".repeat(40)); // 40 characters, 80 bytes
         Map<String, Object> longName = new java.util.HashMap<>(user);
@@ -401,7 +439,8 @@ class SubmissionApiIntegrationTest {
     @Test
     void teacherWithoutCodeIsForbidden() {
         ResponseEntity<Map> response = rest.postForEntity("/api/v1/auth/register",
-                Map.of("email", "nocode@example.com", "password", "Password123!", "fullName", "T", "role", "TEACHER"),
+                Map.of("organization", organization(), "email", "nocode@example.com", "password", "Password123!",
+                        "fullName", "T", "role", "TEACHER"),
                 Map.class);
         assertThat(response.getStatusCode()).isEqualTo(HttpStatus.FORBIDDEN);
     }
@@ -409,14 +448,15 @@ class SubmissionApiIntegrationTest {
     @Test
     void meReturnsTokenIdentity() {
         ResponseEntity<Map> registered = rest.postForEntity("/api/v1/auth/register",
-                Map.of("email", "me@example.com", "password", "Password123!", "fullName", "Me", "role", "STUDENT"),
+                Map.of("organization", organization(), "email", "me@example.com", "password", "Password123!",
+                        "fullName", "Me", "role", "STUDENT"),
                 Map.class);
         String token = (String) registered.getBody().get("accessToken");
         String id = (String) ((Map) registered.getBody().get("user")).get("id");
         ResponseEntity<Map> response = rest.exchange("/api/v1/me", HttpMethod.GET, entity(token, null), Map.class);
         assertThat(response.getStatusCode()).isEqualTo(HttpStatus.OK);
         assertThat(response.getBody()).containsEntry("email", "me@example.com").containsEntry("role", "STUDENT")
-                .containsEntry("id", id).hasSize(3);
+                .containsEntry("id", id).containsEntry("organizationSlug", organization()).hasSize(5);
     }
 
     @Test
@@ -438,10 +478,28 @@ class SubmissionApiIntegrationTest {
         return rest.exchange("/api/v1/courses", HttpMethod.OPTIONS, new HttpEntity<>(headers), String.class);
     }
 
+    private String organization;
+    private String adminToken;
+
+    /** Signs up this test's organization once and returns its slug. */
+    private String organization() {
+        if (organization == null) {
+            organization = "org-" + java.util.UUID.randomUUID().toString().substring(0, 8);
+            ResponseEntity<Map> signup = rest.postForEntity("/api/v1/organizations", Map.of("organizationName", "Org",
+                    "slug", organization, "plan", "BASIC", "email", "owner@example.com", "password", "Password123!",
+                    "fullName", "Owner"), Map.class);
+            assertThat(signup.getStatusCode()).isEqualTo(HttpStatus.CREATED);
+            adminToken = (String) signup.getBody().get("accessToken");
+        }
+        return organization;
+    }
+
     private String register(String email, String fullName, String role) {
+        String teacherCode = jdbc.queryForObject("select teacher_code from organizations where slug = ?", String.class,
+                organization());
         ResponseEntity<Map> response = rest.postForEntity("/api/v1/auth/register",
-                Map.of("email", email, "password", "Password123!", "fullName", fullName, "role", role,
-                        "teacherCode", "test-code"), Map.class);
+                Map.of("organization", organization, "email", email, "password", "Password123!", "fullName", fullName,
+                        "role", role, "teacherCode", teacherCode), Map.class);
         assertThat(response.getStatusCode()).isEqualTo(HttpStatus.CREATED);
         return (String) response.getBody().get("accessToken");
     }

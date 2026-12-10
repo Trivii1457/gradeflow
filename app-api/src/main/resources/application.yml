@@ -42,10 +42,17 @@ server:
   port: ${PORT:${SERVER_PORT:8080}}
 
 security:
-  teacher-signup-code: ${TEACHER_SIGNUP_CODE}
   jwt:
     secret: ${JWT_SECRET}
     expiration-ms: ${JWT_EXPIRATION_MS:86400000}
+
+platform:
+  admin: # the owner's account; empty leaves it as it is
+    email: ${PLATFORM_ADMIN_EMAIL:}
+    password: ${PLATFORM_ADMIN_PASSWORD:}
+
+submissions:
+  max-in-progress-per-organization: ${MAX_IN_PROGRESS_PER_ORGANIZATION:30} # caps the paid evaluation work
 
 cors:
   allowed-origins: ${CORS_ALLOWED_ORIGINS:http://localhost:3000}

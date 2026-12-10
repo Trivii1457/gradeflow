@@ -1,13 +1,13 @@
 #!/usr/bin/env bash
 # End-to-end smoke test: ./scripts/smoke.sh <baseUrl>   (needs bash, curl, jq)
-# Reads TEACHER_SIGNUP_CODE from the environment. Prints OK and exits 0, or the failed step and exits 1.
-# Secrets (tokens, passwords, the signup code) never reach the output: curl reads them from stdin, not argv.
+# Signs up two fresh organizations, runs the whole flow in the first and checks the second cannot see it.
+# Prints OK and exits 0, or the failed step and exits 1.
+# Secrets (tokens, passwords, the teacher code) never reach the output: curl reads them from stdin, not argv.
 set -u
 
 BASE=${1:-}
 [ -n "$BASE" ] || { echo "usage: $0 <baseUrl>" >&2; exit 2; }
 BASE=${BASE%/}
-[ -n "${TEACHER_SIGNUP_CODE:-}" ] || { echo "TEACHER_SIGNUP_CODE is not set" >&2; exit 2; }
 for tool in curl jq; do command -v "$tool" >/dev/null || { echo "$tool is required" >&2; exit 2; }; done
 
 TIMEOUT_GRADED=180
@@ -52,25 +52,38 @@ field() { printf '%s' "$BODY" | j -r "$1"; }
 # check STEP JQ_FILTER: the last body must satisfy the filter (prints true)
 check() { [ "$(printf '%s' "$BODY" | j -r "$2")" = true ] || fail "$1" "unexpected response content"; }
 
+ORG="smoke-$RUN"; OTHER_ORG="smoke-other-$RUN"
 TEACHER_EMAIL="smoke-teacher-$RUN@example.com"; STUDENT_EMAIL="smoke-student-$RUN@example.com"
 TEACHER_PASS=$(rand); STUDENT_PASS=$(rand)
 
-echo "1/10 register teacher and student"
+# signup SLUG: signs up an organization (plan BASIC) and prints its ADMIN's token
+signup() {
+  call "sign up organization $1" POST /api/v1/organizations "" "$(S=$1 E="smoke-admin-$1@example.com" P=$(rand) \
+    jq -nc '{organizationName:env.S,slug:env.S,plan:"BASIC",email:env.E,password:env.P,fullName:"Smoke Admin"}')"
+  expect "sign up organization $1" 201
+}
+
+echo "1/12 sign up an organization and read its teacher code"
+signup "$ORG"; AT=$(field .accessToken)
+call "read organization" GET /api/v1/organization "$AT"
+expect "read organization" 200; TEACHER_CODE=$(field .teacherCode)
+
+echo "2/12 register teacher and student"
 # secrets reach jq through its environment (env.X), never as arguments visible in the process list
-call "register teacher" POST /api/v1/auth/register "" "$(E=$TEACHER_EMAIL P=$TEACHER_PASS C=$TEACHER_SIGNUP_CODE \
-  jq -nc '{email:env.E,password:env.P,fullName:"Smoke Teacher",role:"TEACHER",teacherCode:env.C}')"
+call "register teacher" POST /api/v1/auth/register "" "$(O=$ORG E=$TEACHER_EMAIL P=$TEACHER_PASS C=$TEACHER_CODE \
+  jq -nc '{organization:env.O,email:env.E,password:env.P,fullName:"Smoke Teacher",role:"TEACHER",teacherCode:env.C}')"
 expect "register teacher" 201; TT=$(field .accessToken)
-call "register student" POST /api/v1/auth/register "" "$(E=$STUDENT_EMAIL P=$STUDENT_PASS \
-  jq -nc '{email:env.E,password:env.P,fullName:"Smoke Student",role:"STUDENT"}')"
+call "register student" POST /api/v1/auth/register "" "$(O=$ORG E=$STUDENT_EMAIL P=$STUDENT_PASS \
+  jq -nc '{organization:env.O,email:env.E,password:env.P,fullName:"Smoke Student",role:"STUDENT"}')"
 expect "register student" 201; ST=$(field .accessToken)
 
-echo "2/10 course and enrollment"
+echo "3/12 course and enrollment"
 call "create course" POST /api/v1/courses "$TT" "$(N="smoke-$RUN" jq -nc '{name:env.N,description:"smoke test"}')"
 expect "create course" 200; COURSE=$(field .id); INVITE=$(field .inviteCode)
 call "join course" POST /api/v1/courses/join "$ST" "$(C=$INVITE jq -nc '{inviteCode:env.C}')"
 expect "join course" 200
 
-echo "3/10 assignment, test cases and rubric"
+echo "4/12 assignment, test cases and rubric"
 call "create assignment" POST "/api/v1/courses/$COURSE/assignments" "$TT" \
   '{"title":"Double it","description":"Print twice the input","language":"PYTHON","testsWeight":70}'
 expect "create assignment" 200; ASG=$(field .id)
@@ -81,12 +94,12 @@ call "set rubric" PUT "/api/v1/assignments/$ASG/rubric" "$TT" \
   '[{"name":"Clarity","description":"Readable code","maxScore":5},{"name":"Structure","description":"Uses a class","maxScore":5}]'
 expect "set rubric" 200
 
-echo "4/10 submit two files"
+echo "5/12 submit two files"
 FILES='{"files":[{"path":"main.py","content":"from doubler import Doubler\nprint(Doubler().apply(int(input())))\n"},{"path":"doubler.py","content":"class Doubler:\n    def apply(self, n):\n        return n * 2\n"}]}'
 call "submit" POST "/api/v1/assignments/$ASG/submissions" "$ST" "$FILES"
 expect "submit" 202; SUB=$(field .submissionId)
 
-echo "5/10 second submission while the first is in progress"
+echo "6/12 second submission while the first is in progress"
 call "second submit" POST "/api/v1/assignments/$ASG/submissions" "$ST" "$FILES"
 if [ "$STATUS" = 202 ]; then
   # accepted: legitimate only if the first one already finished (a fast worker)
@@ -99,7 +112,7 @@ else
   expect "second submit (one-in-progress rule)" 409
 fi
 
-echo "6/10 wait for GRADED (up to ${TIMEOUT_GRADED}s)"
+echo "7/12 wait for GRADED (up to ${TIMEOUT_GRADED}s)"
 deadline=$((SECONDS + TIMEOUT_GRADED)); state=
 while :; do
   call "poll submission" GET "/api/v1/submissions/$SUB" "$ST"
@@ -113,7 +126,7 @@ while :; do
   sleep 3
 done
 
-echo "7/10 student report"
+echo "8/12 student report"
 call "student report" GET "/api/v1/submissions/$SUB/report" "$ST"
 expect "student report" 200
 # all cases pass, so the tests part is worth 5 x 0.70 = 3.50 and the AI rubric can only add to it
@@ -126,13 +139,13 @@ check "report: the visible case must show its details" \
   '[.tests.cases[] | select(.hidden | not)] | length == 1 and all(has("stdin") and has("expectedOutput") and has("stdout"))'
 SCORE=$(field .finalScore)
 
-echo "8/10 teacher report"
+echo "9/12 teacher report"
 call "teacher report" GET "/api/v1/submissions/$SUB/report" "$TT"
 expect "teacher report" 200
 check "report: the teacher must see the hidden case details" \
   '[.tests.cases[] | select(.hidden)] | length == 1 and all(.stdin == "21\n" and .expectedOutput == "42\n")'
 
-echo "9/10 list shows the final score"
+echo "10/12 list shows the final score"
 for who in "$TT" "$ST"; do
   call "list submissions" GET "/api/v1/assignments/$ASG/submissions" "$who"
   expect "list submissions" 200
@@ -140,5 +153,16 @@ for who in "$TT" "$ST"; do
     || fail "list: the entry must be GRADED with finalScore $SCORE" "unexpected response content"
 done
 
-echo "10/10 done"
+echo "11/12 a second organization sees none of it"
+signup "$OTHER_ORG"; OT=$(field .accessToken)
+# another organization's data answers 404, as if it did not exist
+call "other organization reads the submission" GET "/api/v1/submissions/$SUB" "$OT"
+expect "other organization reads the submission" 404
+call "other organization reads the report" GET "/api/v1/submissions/$SUB/report" "$OT"
+expect "other organization reads the report" 404
+call "other organization lists courses" GET /api/v1/courses "$OT"
+expect "other organization lists courses" 200
+check "other organization must not list the first one's course" "[.[] | select(.id == \"$COURSE\")] | length == 0"
+
+echo "12/12 done"
 echo OK

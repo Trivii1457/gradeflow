@@ -1,18 +1,30 @@
 # GradeFlow: guía de integración para el frontend
 
-Esta guía y [`api-contract/openapi.yaml`](../api-contract/openapi.yaml) bastan para construir el frontend completo sin leer el código del backend. Léela una vez de arriba abajo; después úsala como referencia con el índice.
+Esta guía y [`api-contract/openapi.yaml`](../api-contract/openapi.yaml) (versión 1.1.0) bastan para construir el frontend completo sin leer el código del backend. Léela una vez de arriba abajo; después úsala como referencia con el índice.
+
+> **Cambios de la versión 1.1.0 (organizaciones).** GradeFlow pasa a dar servicio a varias instituciones. Cada **organización** tiene sus propios usuarios, cursos, entregas y reportes, y nadie ve los de otra. Lo que cambia para el frontend: el login y el registro llevan el `slug` de la organización (sección 2), hay alta de organizaciones, pantallas del `ADMIN` de la organización y un panel del propietario (sección 3), un límite de cursos por plan (402) y una página pública de venta (sección 11). **Todos los tokens emitidos antes de esta versión reciben 401**: los usuarios deben iniciar sesión otra vez. Los datos y usuarios que ya existían están en la organización con slug `demo`.
 
 ## Qué hace el producto
 
 GradeFlow califica código Python automáticamente. Un **docente** crea un curso y una asignación con casos de prueba (entrada y salida esperada) y una rúbrica. Un **estudiante** se une al curso con un código, escribe o sube uno o varios archivos `.py` y los entrega. Un worker ejecuta el código en un sandbox contra los casos, una IA evalúa la rúbrica y la API devuelve una **nota de 0 a 5** con un reporte: casos pasados, puntaje por criterio y anotaciones sobre líneas concretas del código.
 
+Todo eso ocurre dentro de una **organización** (un colegio, una universidad, una academia). Una organización se da de alta sola desde la página de venta, elige un plan y su primer usuario queda como `ADMIN`.
+
+**Dos aplicaciones.** El frontend son dos piezas separadas:
+
+- **Página pública de venta** (sección 11): explica el producto, muestra los planes y lleva al alta. No pide sesión.
+- **App de trabajo** (la "parte operativa", secciones 2 a 9): alta de la organización, login, pantallas de cada rol y panel del propietario.
+
+Pueden vivir en el mismo proyecto o en dos sitios distintos. Si la página de venta llama a la API desde el navegador, su origen también debe estar en `CORS_ALLOWED_ORIGINS` (sección 1).
+
 | Rol | Qué hace | Pantallas |
 |---|---|---|
 | `TEACHER` | Crea cursos y asignaciones, define casos y rúbrica, ve todas las entregas y reportes completos, reencola entregas atascadas. | Sí |
 | `STUDENT` | Se une a cursos, ve asignaciones, entrega archivos, sigue el estado y lee su reporte. | Sí |
-| `ADMIN` | Existe en la API (ve y hace todo lo anterior) pero no se puede registrar por la API ni tiene pantallas propias en el MVP. | No |
+| `ADMIN` | Administra **su** organización: datos y plan, código de docentes, miembros y solicitud de cambio de plan. En la API también puede hacer lo del docente sobre cualquier curso de su organización. Se crea al dar de alta la organización; no se puede registrar por `/auth/register`. | Sí (sección 3.4) |
+| `PLATFORM_ADMIN` | El propietario del servicio. No pertenece a ninguna organización: ve todas, aplica planes y suspende o reactiva. No ve cursos ni entregas. Su cuenta la crea el operador desde la configuración. | Sí (sección 3.5) |
 
-**Flujo principal:** el docente se registra con el código de docente, crea un curso, comparte su `inviteCode`, crea la asignación y le añade casos y rúbrica. El estudiante se registra, se une con el código, entrega y consulta cada 2 s el estado (`QUEUED` → `RUNNING` → `GRADED`). Cuando está `GRADED` lee el reporte. El docente ve la lista de entregas con su `finalScore` y abre cualquiera. La evaluación es asíncrona: entregar responde enseguida y el resultado llega unos segundos o minutos después.
+**Flujo principal:** una persona da de alta su organización y queda como `ADMIN`; comparte con sus docentes el enlace de acceso (`/o/{slug}/login`) y el código de docentes. El docente se registra con ese código, crea un curso, comparte su `inviteCode`, crea la asignación y le añade casos y rúbrica. El estudiante se registra en la misma organización, se une con el código, entrega y consulta cada 2 s el estado (`QUEUED` → `RUNNING` → `GRADED`). Cuando está `GRADED` lee el reporte. El docente ve la lista de entregas con su `finalScore` y abre cualquiera. La evaluación es asíncrona: entregar responde enseguida y el resultado llega unos segundos o minutos después.
 
 > Los ejemplos de respuesta de esta guía se capturaron contra una API local; los tokens, contraseñas y códigos son marcadores. Los textos del reporte (comentarios y sugerencias) son de muestra: los reales los escribe la IA.
 
@@ -28,6 +40,7 @@ GradeFlow califica código Python automáticamente. Un **docente** crea un curso
 8. [Errores](#8-errores)
 9. [Ejemplo completo](#9-ejemplo-completo)
 10. [Lo que el backend no hace](#10-lo-que-el-backend-no-hace)
+11. [Página pública de venta](#11-página-pública-de-venta)
 
 ---
 
@@ -62,40 +75,63 @@ Convenciones de los datos: los ids son UUID; las fechas son instantes ISO 8601 e
 
 ## 2. Sesión
 
-No hay cookies ni sesión en el servidor: cada petición a `/api/v1/**` lleva `Authorization: Bearer <accessToken>`, salvo las de `/api/v1/auth/**`.
+No hay cookies ni sesión en el servidor: cada petición a `/api/v1/**` lleva `Authorization: Bearer <accessToken>`, salvo las públicas: `/api/v1/auth/**`, `POST /api/v1/organizations` y `/api/v1/public/**`.
 
-**Registro** — `POST /api/v1/auth/register` → `201`
+**Una cuenta pertenece a una organización.** El token solo vale para la organización con la que se inició sesión. El mismo correo puede tener cuentas distintas (y contraseñas distintas) en dos organizaciones, por eso el login y el registro llevan el `slug` de la organización. El `slug` es el identificador corto de la organización en minúsculas (`colegio-andino`); el usuario lo ve en su enlace de acceso.
+
+**Alta de una organización** — `POST /api/v1/organizations` → `201`. Pública. Crea la organización y su primer usuario, con rol `ADMIN`, y devuelve su sesión (mismo cuerpo que el login).
 
 | Campo | Regla |
 |---|---|
-| `email` | Correo válido, hasta 320 caracteres, sin espacios al inicio ni al final. Se guarda en minúsculas. |
-| `password` | De 8 a 72 caracteres **y como máximo 72 bytes en UTF-8** (ver la nota). |
-| `fullName` | Obligatorio, no solo espacios, hasta 255 caracteres. |
-| `role` | `STUDENT` o `TEACHER`. `ADMIN` se rechaza con 400. |
-| `teacherCode` | Obligatorio solo si `role` es `TEACHER`: el código que el operador entrega a los docentes. Con `STUDENT` se ignora. |
+| `organizationName` | Obligatorio, hasta 255 caracteres. Es el nombre visible. |
+| `slug` | De 3 a 40 caracteres `a-z`, `0-9` y `-`, sin guion al principio ni al final: `^[a-z0-9][a-z0-9-]{1,38}[a-z0-9]$`. El servidor quita espacios laterales y pasa a minúsculas antes de validar. Reservados: `admin`, `api`, `app`, `platform`, `www`. Único: si ya existe responde 409. |
+| `plan` | `BASIC` o `PRO` (sección 3.4). |
+| `email`, `password`, `fullName` | Los del primer `ADMIN`, con las reglas del registro. |
 
-> Nota: con contraseñas de 72 caracteres o menos pero más de 72 bytes (por ejemplo, 40 letras `ñ`) el servidor responde 400 (`Password exceeds 72 bytes`). Limita en el formulario `new TextEncoder().encode(password).length <= 72`.
-
-**Login** — `POST /api/v1/auth/login` con `{ email, password }` → `200`. Mismo cuerpo que el registro. Con correo inexistente o contraseña incorrecta responde 401 `Invalid credentials` (no se distingue cuál falló).
+Sugiere el slug a partir del nombre mientras escribe y deja editarlo. Reglas, en este orden: minúsculas; quita las tildes (`á` → `a`, `ñ` → `n`); espacios a `-`; elimina cualquier otro carácter fuera de `a-z`, `0-9` y `-`; une los `-` repetidos en uno; quita los `-` del principio y del final; corta a 40 caracteres (si el corte deja un `-` final, quítalo también). **Elegir `PRO` no da Pro**: no hay cobro en línea, así que la organización empieza en `BASIC` con `requestedPlan: "PRO"` y el propietario activa Pro cuando confirma el pago por fuera. Díselo al usuario al terminar el alta: «Tu organización empieza en el plan Básico. Activaremos Pro cuando confirmemos el pago.»
 
 ```json
 {
   "accessToken": "<TOKEN>",
   "tokenType": "Bearer",
   "expiresIn": 86400000,
-  "user": { "id": "dfa89c86-d6cb-46ab-a0ff-c12a86db7755", "email": "docente@example.com", "fullName": "Ana Docente", "role": "TEACHER" }
+  "user": { "id": "587b8614-c1a6-4b58-8f5a-5e9ce2f3bc4c", "email": "admin@andino.edu", "fullName": "Laura Admin", "role": "ADMIN" },
+  "organization": { "id": "866ad2f6-fb7f-4719-b08b-d9967fe77184", "name": "Colegio Andino", "slug": "colegio-andino", "plan": "BASIC", "requestedPlan": "PRO" }
 }
 ```
 
-**Identidad** — `GET /api/v1/me` → `{ "id", "email", "role" }`. Lee el token, no trae `fullName`. Úsalo al arrancar la app con un token guardado: si responde 401, la sesión terminó.
+**Registro** — `POST /api/v1/auth/register` → `201`
+
+| Campo | Regla |
+|---|---|
+| `organization` | Slug de la organización. Obligatorio. Sale de la ruta (`/o/{slug}/registro`), no se le pide al usuario si ya lo tienes. |
+| `email` | Correo válido, hasta 320 caracteres, sin espacios al inicio ni al final. Se guarda en minúsculas. Único dentro de la organización. |
+| `password` | De 8 a 72 caracteres **y como máximo 72 bytes en UTF-8** (ver la nota). |
+| `fullName` | Obligatorio, no solo espacios, hasta 255 caracteres. |
+| `role` | `STUDENT` o `TEACHER`. `ADMIN` y `PLATFORM_ADMIN` se rechazan con 400. |
+| `teacherCode` | Obligatorio solo si `role` es `TEACHER`: el código de docentes **de esa organización**, que su `ADMIN` ve en su pantalla (A1). Con `STUDENT` se ignora. |
+
+> Nota: con contraseñas de 72 caracteres o menos pero más de 72 bytes (por ejemplo, 40 letras `ñ`) el servidor responde 400 (`Password exceeds 72 bytes`). Limita en el formulario `new TextEncoder().encode(password).length <= 72`.
+
+**Login** — `POST /api/v1/auth/login` con `{ organization, email, password }` → `200`, mismo cuerpo que el alta. Si la organización no existe, el correo no tiene cuenta en ella o la contraseña es incorrecta responde 401 `Invalid credentials` (no se distingue cuál falló). Si las credenciales son correctas pero la organización está suspendida, 403 `Organization is suspended`.
+
+**Login del propietario** — `POST /api/v1/auth/platform/login` con `{ email, password }` → `200`, con `user.role: "PLATFORM_ADMIN"` y `organization: null`. Las cuentas de organización no entran por aquí ni el propietario por `/auth/login` (los dos responden 401 `Invalid credentials`).
+
+**Identidad** — `GET /api/v1/me` → `{ "id", "email", "role", "organizationId", "organizationSlug" }` (los dos últimos son `null` para el propietario). Lee el token, no trae `fullName`. Úsalo al arrancar la app con un token guardado: si responde 401, la sesión terminó.
+
+**Rutas de login y el último slug.** Ruta sugerida: `/o/{slug}/login` (y `/o/{slug}/registro`). Es el enlace que el `ADMIN` reparte; el formulario solo pide correo y contraseña y envía el `slug` de la ruta. Al iniciar sesión con éxito guarda el slug en `localStorage` (por ejemplo `gradeflow.lastOrg`; no es secreto). En `/login`, sin slug en la ruta, redirige a `/o/{último slug}/login` si lo hay; si no, muestra un campo «Organización» (el slug) con el texto «Lo encuentras en el enlace que te dio tu institución». Ofrece «¿Otra organización?» para cambiarlo. El propietario entra por una ruta propia, por ejemplo `/plataforma/login`, que no se enlaza desde la página de venta.
+
+**A dónde va cada rol tras el login:** `ADMIN` a `/admin/organizacion`, `TEACHER` a `/docente/cursos`, `STUDENT` a `/estudiante/cursos`, `PLATFORM_ADMIN` a `/plataforma`.
+
+**Organización suspendida.** El propietario puede suspender una organización (por ejemplo, por falta de pago). Mientras lo esté, el login y el registro responden 403 `Organization is suspended` y **cualquier token vigente de esa organización recibe 401** en todo. Ese 401 es igual a una sesión vencida: el usuario vuelve al login y allí verá el 403. Texto: «Tu organización está suspendida. Contacta con su administrador.»; si quien lo ve es el `ADMIN` (lo sabes por el `user.role` de su última sesión), «Tu organización está suspendida. Contacta con GradeFlow.» Mientras dure, sus entregas pendientes no se evalúan: terminan `FAILED`, y tras la reactivación el docente del curso o el `ADMIN` las reencola (`POST /submissions/{id}/retry`). No se borra nada; al reactivarla todo vuelve a funcionar.
+
+**Después de esta versión hay que iniciar sesión otra vez.** Los tokens emitidos antes de las organizaciones no llevan organización y reciben 401. El manejo normal del 401 (abajo) lo resuelve, pero el login necesita ahora el slug y esos usuarios no tienen uno guardado: todos los que ya existían están en la organización `demo`, así que su enlace es `/o/demo/login`. Comunícalo al publicar esta versión.
 
 **Duración.** `expiresIn` está en **milisegundos**: por defecto `86400000`, 24 horas (el operador puede cambiarlo con `JWT_EXPIRATION_MS`). Calcula `expiraEn = Date.now() + expiresIn` al iniciar sesión. **No hay refresh token ni endpoint de logout:** cuando el token vence hay que volver a iniciar sesión, y cerrar sesión es borrar el token del cliente.
 
-**Dónde guardar el token** (decisión del frontend; esta es la recomendación): en `sessionStorage`, con un único módulo que lo lee y arma la cabecera. La API no usa cookies, así que una cookie `httpOnly` no es posible; `sessionStorage` sobrevive a recargar la página y se borra al cerrar la pestaña, lo que limita el daño de un XSS frente a `localStorage`, a cambio de iniciar sesión otra vez en una pestaña nueva.
+**Dónde guardar el token** (decisión del frontend; esta es la recomendación): en `sessionStorage`, con un único módulo que lo lee y arma la cabecera. La API no usa cookies, así que una cookie `httpOnly` no es posible; `sessionStorage` sobrevive a recargar la página y se borra al cerrar la pestaña, lo que limita el daño de un XSS frente a `localStorage`, a cambio de iniciar sesión otra vez en una pestaña nueva. Guarda junto al token el objeto `organization` (y `user`) de la respuesta del login o del alta: docentes y estudiantes no pueden volver a pedirlo (`GET /organization` es solo de `ADMIN`, y `GET /me` trae solo `organizationId` y `organizationSlug`).
 
-**Qué hacer ante un 401.** Fuera de `/auth/login`, un 401 significa token ausente, vencido o inválido: borra el token, guarda la ruta actual, lleva al login con el mensaje «Tu sesión terminó» y vuelve a esa ruta al entrar. En `/auth/login` un 401 es «Correo o contraseña incorrectos»: se queda en el formulario. No reintentes automáticamente una petición con 401. Un 403 con el token vigente no es sesión: es falta de permiso (sección 8).
-
-**ADMIN.** Si el login devuelve `role: "ADMIN"`, muestra «Esta cuenta no tiene pantallas en esta versión» y un botón para cerrar sesión.
+**Qué hacer ante un 401.** Fuera de `/auth/login` y `/auth/platform/login`, un 401 significa token ausente, vencido, inválido, anterior a esta versión o de una organización suspendida: borra el token, guarda la ruta actual, lleva al login de su organización (`/o/{último slug}/login`; el propietario, a `/plataforma/login`) con el mensaje «Tu sesión terminó» y vuelve a esa ruta al entrar. En el login un 401 es «Correo o contraseña incorrectos»; en el formulario donde el usuario escribe el slug (`/login` con el campo «Organización»), «Organización, correo o contraseña incorrectos», porque la API no distingue un slug inexistente. Se queda en el formulario. No reintentes automáticamente una petición con 401. Un 403 con el token vigente no es sesión: es falta de permiso (sección 8).
 
 ---
 
@@ -105,10 +141,21 @@ No hay cookies ni sesión en el servidor: cada petición a `/api/v1/**` lleva `A
 
 | Método y ruta | Quién | Éxito |
 |---|---|---|
+| `GET /public/plans` | público | 200 |
+| `POST /organizations` | público (alta de organización) | 201 |
 | `POST /auth/register`, `POST /auth/login` | público | 201, 200 |
+| `POST /auth/platform/login` | público (propietario) | 200 |
 | `GET /me` | cualquiera | 200 |
-| `POST /courses` | `TEACHER` | 200 |
-| `GET /courses` | cualquiera (sus cursos) | 200 |
+| `GET /organization` | `ADMIN` | 200 |
+| `POST /organization/teacher-code` | `ADMIN` | 200 |
+| `GET /organization/members?role=` | `ADMIN` | 200 |
+| `PUT /organization/plan-request` | `ADMIN` | 200 |
+| `GET /platform/summary` | `PLATFORM_ADMIN` | 200 |
+| `GET /platform/organizations` | `PLATFORM_ADMIN` | 200 |
+| `PUT /platform/organizations/{organizationId}/plan` | `PLATFORM_ADMIN` | 200 |
+| `PUT /platform/organizations/{organizationId}/active` | `PLATFORM_ADMIN` | 200 |
+| `POST /courses` | `TEACHER`, `ADMIN` | 200 |
+| `GET /courses` | cualquiera de una organización (sus cursos; `ADMIN`, todos los de la organización) | 200 |
 | `POST /courses/join` | `STUDENT` | 200 |
 | `POST /courses/{courseId}/assignments` | docente del curso | 200 |
 | `GET /courses/{courseId}/assignments` | docente del curso, estudiante matriculado | 200 |
@@ -121,25 +168,30 @@ No hay cookies ni sesión en el servidor: cada petición a `/api/v1/**` lleva `A
 | `GET /submissions/{submissionId}/report` | dueño, docente del curso | 200 |
 | `POST /submissions/{submissionId}/retry` | docente del curso | 202 |
 
-Todos los paths llevan el prefijo `/api/v1`. `ADMIN` puede lo mismo que el docente sobre cualquier curso y además entregar, pero sin pantallas. Un docente de otro curso recibe 403 en todo lo ajeno.
+Todos los paths llevan el prefijo `/api/v1`. `ADMIN` puede lo mismo que el docente sobre cualquier curso de su organización y además entregar. Un docente de otro curso recibe 403 en todo lo ajeno. Un curso, asignación o entrega **de otra organización** responde 404, como si no existiera. `PLATFORM_ADMIN` recibe 403 en cursos, asignaciones y entregas, y el `ADMIN` recibe 403 en `/platform/**`.
 
 Cada pantalla tiene tres estados que debes pintar: **cargando** (esqueleto o indicador mientras llega la respuesta), **vacío** (lista `[]`, no es un error) y **error** (mensaje de la sección 8 con un botón «Reintentar»; un 401 lleva al login). Las rutas son sugerencias.
 
 ### 3.1 Pantallas comunes
 
-**Registro** (`/registro`)
-- Campos: correo, contraseña, nombre completo, rol (`STUDENT`/`TEACHER`) y, solo si elige `TEACHER`, «código de docente» (se lo da quien administra el servicio).
-- Llamada: `POST /auth/register`. Al éxito guarda el token y entra a la pantalla de inicio de su rol.
-- Errores: 400 (`campo: mensaje`; el `campo` es el nombre de la propiedad, úsalo para marcar el input), 403 `Invalid teacher signup code` («El código de docente no es correcto»), 409 `Email already registered`.
+**Alta de organización** (`/registro-organizacion?plan=BASIC|PRO`; la página de venta enlaza aquí)
+- Campos: nombre de la organización, slug (sugerido desde el nombre, editable, con la vista previa del enlace `…/o/{slug}/login`), plan (preseleccionado desde `?plan=`), y correo, contraseña y nombre completo del administrador.
+- Llamada: `POST /organizations`. Al éxito guarda el token y el slug (sección 2) y lleva a A1 con un aviso de bienvenida: el enlace de acceso para compartir y, si `organization.requestedPlan` es `"PRO"`, «Tu organización empieza en el plan Básico. Activaremos Pro cuando confirmemos el pago.»
+- Errores: 400 `Invalid organization slug` («El identificador solo admite minúsculas, números y guiones, de 3 a 40 caracteres»; valida antes con la expresión de la sección 2), 409 `Organization slug already taken` («Ese identificador ya está en uso; prueba otro»), 400 de campos como en el registro.
 
-**Login** (`/login`): `POST /auth/login`; luego redirige según `user.role`: docente a `/docente/cursos`, estudiante a `/estudiante/cursos`.
+**Registro** (`/o/{slug}/registro`)
+- Campos: correo, contraseña, nombre completo, rol (`STUDENT`/`TEACHER`) y, solo si elige `TEACHER`, «código de docente» (se lo da el administrador de su organización). La organización sale de la ruta.
+- Llamada: `POST /auth/register` con `organization` = slug. Al éxito guarda el token y el slug y entra a la pantalla de inicio de su rol.
+- Errores: 400 (`campo: mensaje`; el `campo` es el nombre de la propiedad, úsalo para marcar el input), 403 `Invalid teacher signup code` («El código de docente no es correcto»), 403 `Organization is suspended`, 404 `Organization not found` («No existe esa organización. Revisa el enlace.»), 409 `Email already registered`.
+
+**Login** (`/o/{slug}/login`, `/login` y `/plataforma/login`): `POST /auth/login` con el slug de la ruta (el propietario, `POST /auth/platform/login`); luego redirige según `user.role` (sección 2). Errores: 401 `Invalid credentials`, 403 `Organization is suspended`.
 
 ### 3.2 Docente
 
 **D1. Mis cursos** (`/docente/cursos`)
 - Llamadas: `GET /courses` al cargar. «Crear curso»: `POST /courses` con `{ name, description }`; al éxito añade el curso a la lista.
 - Campos: `name`, `description`, `inviteCode` (con botón «Copiar»: es lo que los estudiantes necesitan), `createdAt`.
-- Vacío: «Aún no tienes cursos» y el botón de crear. Errores: 400 si el nombre está vacío; el nombre admite hasta 255 caracteres.
+- Vacío: «Aún no tienes cursos» y el botón de crear. Errores: 400 si el nombre está vacío; el nombre admite hasta 255 caracteres. **402** `Plan BASIC allows at most 4 courses` (o `Plan PRO allows at most 15 courses`): la organización llegó al límite de su plan, que cuenta los cursos de todos sus docentes. Texto: «Tu organización llegó al límite de cursos de su plan. Pide a su administrador que solicite un plan mayor.»
 
 **D2. Curso y sus asignaciones** (`/docente/cursos/:courseId`)
 - Llamadas: `GET /courses/{courseId}/assignments`. El curso (nombre, código) ya está en la lista de D1: no hay `GET /courses/{id}`, así que pásalo por estado de la ruta o vuelve a leer `GET /courses`. «Crear asignación»: `POST /courses/{courseId}/assignments`; al éxito lleva a D3.
@@ -197,6 +249,58 @@ Cada pantalla tiene tres estados que debes pintar: **cargando** (esqueleto o ind
 
 **E5. Reporte** (misma pantalla que E4 al terminar, o `/estudiante/entregas/:submissionId/reporte`): `GET /submissions/{id}/report` (200 solo si `GRADED`). Contenido y reglas en la sección 7. Un 409 aquí significa que la entrega no está `GRADED`: vuelve a leer `GET /submissions/{id}` y actúa según su `status`.
 
+### 3.4 Administrador de la organización (`ADMIN`)
+
+**Planes.** `BASIC` permite hasta **4 cursos** por organización y `PRO` hasta **15** (valores en `GET /public/plans`, no los escribas a mano). El límite cuenta todos los cursos de la organización. Crear uno de más responde 402 (D1). Bajar de plan no borra nada: los cursos existentes siguen funcionando y solo se impide crear más. No hay cobro en línea: el `ADMIN` **solicita** un cambio y el propietario lo aplica tras cobrar por fuera.
+
+**A1. Organización** (`/admin/organizacion`)
+- Llamada: `GET /organization` →
+
+  ```json
+  { "id": "866ad2f6-fb7f-4719-b08b-d9967fe77184", "name": "Colegio Andino", "slug": "colegio-andino",
+    "plan": "BASIC", "requestedPlan": "PRO", "maxCourses": 4, "courses": 0, "teacherCode": "032FF38AC1EE", "active": true }
+  ```
+- Muestra: nombre; **enlace de acceso** `https://<frontend>/o/{slug}/login` con «Copiar» (es lo que reciben docentes y estudiantes); plan y uso de cursos (`courses` de `maxCourses`, con una barra; al llegar al límite, «Llegaste al límite de cursos de tu plan»); si `requestedPlan` no es `null`, «Solicitaste el plan Pro; lo activaremos al confirmar el pago».
+- **Código de docentes**: `teacherCode` con «Copiar» y un botón «Generar otro» (`POST /organization/teacher-code` → `{ "teacherCode": "7E1BD81EBFE9" }`). Pide confirmación: «El código actual dejará de funcionar. Los docentes ya registrados no se ven afectados.» Explica que solo lo necesitan los docentes; los estudiantes se registran sin código.
+- El `ADMIN` de la organización `demo` debe generar un código nuevo la primera vez: el actual lo creó la migración y nadie lo ha repartido.
+
+**A2. Miembros** (`/admin/miembros`)
+- Llamada: `GET /organization/members` (todos) o `GET /organization/members?role=TEACHER` (o `STUDENT`, `ADMIN`) para las pestañas «Docentes», «Estudiantes», «Administradores». Sin paginación, de los más antiguos a los más recientes.
+- Cada fila: `fullName`, `email`, `role`, `createdAt`. Solo lectura: no hay alta, baja ni cambio de rol desde la API.
+- Vacío: «Todavía no hay docentes. Comparte el enlace de acceso y el código de docentes.»
+
+**A3. Plan** (`/admin/plan`)
+- Llamadas: `GET /public/plans` para las dos opciones y `GET /organization` para el plan actual. «Solicitar Pro» (o «Solicitar Básico»): `PUT /organization/plan-request` con `{ "plan": "PRO" }` → devuelve la organización como en A1.
+- Pedir el plan que ya tiene retira la solicitud (`requestedPlan` vuelve a `null`): úsalo para un botón «Cancelar solicitud».
+- Texto: «El cambio se aplica cuando confirmemos el pago.» Indica cómo pagar o contactar (dato del propietario, no de la API). El backend no envía correos.
+
+El `ADMIN` también puede usar las pantallas del docente (D1 a D5) sobre cualquier curso de su organización: `GET /courses` le devuelve todos. Es opcional; si no las ofreces, el menú del `ADMIN` son A1, A2 y A3.
+
+### 3.5 Panel del propietario (`PLATFORM_ADMIN`)
+
+Una sección aparte de la app (`/plataforma`), solo para la cuenta del propietario. No muestra cursos ni entregas: el propietario no tiene acceso a ellos.
+
+**P1. Resumen** (`/plataforma`): `GET /platform/summary` →
+
+```json
+{ "organizations": 2, "users": 1, "courses": 4, "submissions": 0, "pendingPlanRequests": 0 }
+```
+
+Cuatro cifras y, si `pendingPlanRequests` es mayor que 0, un aviso «N solicitudes de cambio de plan» que lleva a P2 filtrado.
+
+**P2. Organizaciones** (`/plataforma/organizaciones`)
+- Llamada: `GET /platform/organizations` (todas, de la más antigua a la más reciente, sin paginación). Cada fila:
+
+  ```json
+  { "id": "866ad2f6-fb7f-4719-b08b-d9967fe77184", "name": "Colegio Andino", "slug": "colegio-andino",
+    "plan": "BASIC", "requestedPlan": "PRO", "active": true, "createdAt": "2026-12-10T11:31:24.411812Z",
+    "admins": 1, "teachers": 0, "students": 0, "courses": 4, "submissions": 0 }
+  ```
+- Columnas: nombre y slug, plan (con «pide Pro» si `requestedPlan` no es `null`), estado (Activa / Suspendida), miembros por rol, cursos, entregas, fecha de alta. Filtros en el cliente: «Con solicitud pendiente», «Suspendidas».
+- **Aplicar plan**: `PUT /platform/organizations/{id}/plan` con `{ "plan": "PRO" }`. Aplica el plan y borra la solicitud. Devuelve la fila actualizada: reemplázala.
+- **Suspender / Reactivar**: `PUT /platform/organizations/{id}/active` con `{ "active": false }` o `true`. Pide confirmación al suspender: «Sus usuarios no podrán entrar hasta que la reactives y sus entregas pendientes no se evaluarán (quedarán como fallidas y se pueden reencolar después). No se borra nada.» Devuelve la fila actualizada.
+- Errores: 404 `Organization not found` (recarga la lista), 403 si la cuenta no es el propietario.
+
 ---
 
 ## 4. Estados de una entrega
@@ -220,13 +324,15 @@ El worker reintenta una evaluación que falla hasta 3 veces (esperas de 5 s y 20
 
 Para el docente: `FAILED` es «La evaluación falló» con el botón «Reencolar»; las demás igual que arriba.
 
-**Una entrega en curso por asignación.** Un estudiante solo puede tener una entrega `QUEUED`, `RUNNING` o `RETRYING` por asignación. Mientras exista, `POST …/submissions` responde `409 You already have a submission in progress for this assignment`. Cuando la anterior llega a `GRADED` o `FAILED` puede enviar otra. Qué hace la interfaz:
+**Una entrega en curso por asignación.** Un estudiante (y también un `ADMIN`) solo puede tener una entrega `QUEUED`, `RUNNING` o `RETRYING` por asignación. Mientras exista, `POST …/submissions` responde `409 You already have a submission in progress for this assignment`. Cuando la anterior llega a `GRADED` o `FAILED` puede enviar otra. Qué hace la interfaz:
 
 - **Prevenir:** deshabilita «Enviar» si la lista de entregas del estudiante tiene una en curso, y al enviar con éxito navega a E4 en lugar de dejar el botón activo.
 - **Si llega un 409 igualmente** (dos pestañas, doble clic, otro dispositivo): no es un error de datos. No borres lo que escribió. Vuelve a leer `GET /assignments/{id}/submissions?size=20` y la asignación: si hay una entrega en curso, muestra «Ya tienes una entrega en evaluación» y enlaza a su estado; si no la hay, el 409 es que `ready` es `false` («Esta tarea todavía no está lista para recibir entregas»). Así decides por el estado de los datos y no por el texto en inglés.
 - El docente que reencola una entrega vieja mientras el estudiante tiene otra en curso recibe 409 (sección 3.2, D4).
 
-**`FAILED` nunca es culpa del estudiante.** Un error de sintaxis, una excepción, un bucle infinito o una salida incorrecta terminan en `GRADED` con casos que no pasan (`timedOut: true` en un bucle infinito). `FAILED` significa que falló la infraestructura: el sandbox, la IA tras 3 intentos, la cola (503 al entregar) o una asignación que perdió sus casos. No uses lenguaje que culpe al estudiante y no le pidas «corregir su código» por un `FAILED`.
+**Límite por organización.** Además, toda la organización admite un número máximo de entregas en curso a la vez (30 por defecto, lo fija el operador). Por encima, `POST …/submissions` responde `429 Your organization has too many submissions being evaluated; try again in a few minutes` y no guarda nada. Muestra «Tu organización tiene muchas entregas en evaluación. Inténtalo en unos minutos.», conserva los archivos y no reintentes solo.
+
+**`FAILED` nunca es culpa del estudiante.** Un error de sintaxis, una excepción, un bucle infinito o una salida incorrecta terminan en `GRADED` con casos que no pasan (`timedOut: true` en un bucle infinito). `FAILED` significa que falló la infraestructura: el sandbox, la IA tras 3 intentos, la cola (503 al entregar), una asignación que perdió sus casos o una organización suspendida. No uses lenguaje que culpe al estudiante y no le pidas «corregir su código» por un `FAILED`.
 
 ---
 
@@ -401,12 +507,14 @@ Los 401 y 403 que genera la capa de seguridad solo traen `status` y `detail`: `{
 | Código | Significado | Qué hace la interfaz |
 |---|---|---|
 | 400 | Dato inválido, cuerpo ilegible o UUID mal formado | Marca el campo o muestra «Revisa los datos». Un 400 por UUID o JSON indica un bug del frontend. |
-| 401 | Sin token, vencido o inválido (en `/auth/login`: credenciales incorrectas) | Sección 2. |
-| 403 | Sin permiso, o código de docente incorrecto | «No tienes permiso para hacer esto». No es sesión vencida. |
-| 404 | No existe ese curso, asignación, entrega o reporte | «No encontramos lo que buscas» y volver a la lista. |
+| 401 | Sin token, vencido, inválido, anterior a la versión 1.1.0 o de una organización suspendida (en el login: credenciales incorrectas) | Sección 2. |
+| 402 | La organización llegó al límite de cursos de su plan | «Tu organización llegó al límite de cursos de su plan.» (D1) |
+| 403 | Sin permiso, código de docente incorrecto u organización suspendida (en login y registro) | «No tienes permiso para hacer esto». No es sesión vencida. |
+| 404 | No existe ese curso, asignación, entrega, reporte u organización, o es de otra organización | «No encontramos lo que buscas» y volver a la lista. |
 | 405 / 415 | Método o `Content-Type` no admitido | Bug del frontend: envía `application/json`. |
 | 409 | Conflicto de estado | Según el endpoint (tabla siguiente). |
 | 422 | Entrega fuera de plazo | «El plazo de esta tarea terminó». |
+| 429 | La organización tiene demasiadas entregas en evaluación a la vez | «Tu organización tiene muchas entregas en evaluación. Inténtalo en unos minutos.» |
 | 500 | Error del servidor (`Internal server error`) | «Algo salió mal. Inténtalo de nuevo.» |
 | 503 | La cola de evaluación no responde | «El servicio está ocupado. Inténtalo en un momento.» |
 | (0) | Sin respuesta | «Sin conexión con el servidor.» |
@@ -415,17 +523,25 @@ Los 401 y 403 que genera la capa de seguridad solo traen `status` y `detail`: `{
 
 | Endpoint | Estados posibles |
 |---|---|
-| `POST /auth/register` | 201; 400 (campos, rol desconocido, `ADMIN registration is not allowed`); 403 código de docente; 409 correo repetido |
-| `POST /auth/login` | 200; 400; 401 |
+| `GET /public/plans` | 200 |
+| `POST /organizations` | 201; 400 (campos, plan desconocido, slug inválido); 409 slug ocupado |
+| `POST /auth/register` | 201; 400 (campos, rol desconocido, `ADMIN registration is not allowed`); 403 código de docente u organización suspendida; 404 organización; 409 correo repetido |
+| `POST /auth/login` | 200; 400; 401; 403 organización suspendida |
+| `POST /auth/platform/login` | 200; 400; 401 |
 | `GET /me` | 200; 401 |
-| `POST /courses` | 200; 400; 401; 403 (no es docente) |
-| `GET /courses` | 200 (puede ser `[]`); 401 |
+| `GET /organization`, `POST /organization/teacher-code` | 200; 401; 403 (no es `ADMIN`) |
+| `GET /organization/members` | 200 (puede ser `[]` con un filtro); 400 (`role` desconocido); 401; 403 |
+| `PUT /organization/plan-request` | 200; 400; 401; 403 |
+| `GET /platform/summary`, `GET /platform/organizations` | 200; 401; 403 (no es `PLATFORM_ADMIN`) |
+| `PUT /platform/organizations/{id}/plan`, `…/active` | 200; 400; 401; 403; 404 organización |
+| `POST /courses` | 200; 400; 401; 402 límite del plan; 403 (no es docente ni `ADMIN`) |
+| `GET /courses` | 200 (puede ser `[]`); 401; 403 (`PLATFORM_ADMIN`) |
 | `POST /courses/join` | 200; 400; 401; 403 (no es estudiante); 404 código desconocido; 409 ya matriculado |
 | `POST /courses/{id}/assignments` | 200; 400; 401; 403 (no es docente de ese curso); 404 |
 | `GET /courses/{id}/assignments` | 200; 401; 403 (no pertenece al curso); 404 |
 | `GET /assignments/{id}` | 200; 401; 403; 404 |
 | `PUT /assignments/{id}/test-cases`, `…/rubric` | 200; 400; 401; 403; 404 |
-| `POST /assignments/{id}/submissions` | 202; 400; 401; 403 (docente, o estudiante no matriculado); 404; 409 (en curso, o asignación sin configurar); 422 plazo; 503 cola |
+| `POST /assignments/{id}/submissions` | 202; 400; 401; 403 (docente, o estudiante no matriculado); 404; 409 (en curso, o asignación sin configurar); 422 plazo; 429 demasiadas entregas en curso en la organización; 503 cola |
 | `GET /assignments/{id}/submissions` | 200 (puede traer `items: []`); 400 (`page`/`size`); 401; 403; 404 |
 | `GET /submissions/{id}` | 200; 401; 403 (no es tuya, o de otro curso); 404 |
 | `GET /submissions/{id}/report` | 200; 401; 403; 404; 409 (aún no calificada, o `FAILED`: lee `GET /submissions/{id}` para distinguir) |
@@ -437,10 +553,17 @@ Todos están en inglés. Los de la columna «Texto sugerido» reemplazan al `det
 
 | `detail` (inglés) | Cuándo | Texto sugerido |
 |---|---|---|
-| `Invalid credentials` | login | «Correo o contraseña incorrectos.» |
-| `Email already registered` | registro | «Ese correo ya tiene una cuenta.» |
+| `Invalid credentials` | login | «Correo o contraseña incorrectos.» (en el formulario con el campo «Organización»: «Organización, correo o contraseña incorrectos.») |
+| `Email already registered` | registro | «Ese correo ya tiene una cuenta en esta organización.» |
 | `Invalid teacher signup code` | registro de docente | «El código de docente no es correcto.» |
-| `ADMIN registration is not allowed` | registro | No debería ocurrir: no ofrezcas ese rol. |
+| `Organization not found` | registro; panel del propietario | «No existe esa organización. Revisa el enlace.» |
+| `Organization is suspended` | login, registro | «Tu organización está suspendida. Contacta con su administrador.» (a un `ADMIN`: «… Contacta con GradeFlow.») |
+| `Invalid organization slug` | alta de organización | «El identificador solo admite minúsculas, números y guiones, de 3 a 40 caracteres.» |
+| `Organization slug already taken` | alta de organización | «Ese identificador ya está en uso; prueba otro.» |
+| `organization: must not be blank`, `organizationName: must not be blank`, `slug: must not be blank` | registro, login, alta | «Este campo es obligatorio.» |
+| `plan: must not be null` | alta, solicitud de plan | «Elige un plan.» |
+| `Plan BASIC allows at most 4 courses`, `Plan PRO allows at most 15 courses` | crear curso (402) | «Tu organización llegó al límite de cursos de su plan. Pide a su administrador que solicite un plan mayor.» (al `ADMIN`: «… Solicita un plan mayor en Plan.») |
+| `ADMIN registration is not allowed`, `PLATFORM_ADMIN registration is not allowed` | registro | No debería ocurrir: no ofrezcas esos roles. |
 | `password: size must be between 8 and 72` | registro | «La contraseña debe tener entre 8 y 72 caracteres.» |
 | `Password exceeds 72 bytes` | registro | «La contraseña es demasiado larga.» |
 | `fullName: size must be between 0 and 255`, `name: …`, `title: …` | formularios | «Máximo 255 caracteres.» |
@@ -466,6 +589,7 @@ Todos están en inglés. Los de la columna «Texto sugerido» reemplazan al `det
 | `Assignment has no test cases or rubric yet` | entregar | «Esta tarea todavía no está lista para recibir entregas.» |
 | `You already have a submission in progress for this assignment` | entregar | «Ya tienes una entrega en evaluación. Espera a que termine.» |
 | `Assignment submission deadline has passed` | entregar | «El plazo de esta tarea terminó.» |
+| `Your organization has too many submissions being evaluated; try again in a few minutes` | entregar (429) | «Tu organización tiene muchas entregas en evaluación. Inténtalo en unos minutos.» No se guardó nada: deja los archivos en el formulario. |
 | `Invalid file path: <ruta>`, `Duplicate file path: <ruta>`, `Files exceed 262144 bytes in total`, `A submission needs between 1 and 20 files`, `main.py is required and must not be blank`, `Every file needs a path and a content`, `files is required` | entregar | Los evita `validateFiles`; si llegan, «Revisa los archivos de tu entrega» y vuelve a validar. |
 | `The evaluation queue is unavailable; please try again in a moment` | entregar, reencolar | «El servicio está ocupado. Inténtalo en un momento.» (en una entrega: queda `FAILED`, se puede enviar de nuevo) |
 | `Submission is not graded yet` | reporte | «Todavía se está evaluando.» |
@@ -481,26 +605,27 @@ Todos están en inglés. Los de la columna «Texto sugerido» reemplazan al `det
 
 ## 9. Ejemplo completo
 
-Un solo archivo, sin dependencias, que corre tal cual con `node` 18 o superior y también en un navegador. Hace el recorrido completo con un docente y un estudiante: registro, curso, asignación con casos y rúbrica, matrícula, entrega de dos archivos, un segundo envío rechazado por el 409, polling con la política de la sección 5, reporte del estudiante, y la lista de entregas y el reporte completo del docente. Si la entrega termina `FAILED`, el docente la reencola. Crea usuarios y datos nuevos en cada ejecución y no imprime tokens ni contraseñas.
+Un solo archivo, sin dependencias, que corre tal cual con `node` 18 o superior y también en un navegador. Hace el recorrido completo: alta de una organización, lectura de su código de docentes y, con un docente y un estudiante de esa organización: registro, curso, asignación con casos y rúbrica, matrícula, entrega de dos archivos, un segundo envío rechazado por el 409, polling con la política de la sección 5, reporte del estudiante, y la lista de entregas y el reporte completo del docente. Si la entrega termina `FAILED`, el docente la reencola. Crea usuarios y datos nuevos en cada ejecución y no imprime tokens ni contraseñas.
 
 **Node:** guarda el archivo como `ejemplo.js` y ejecuta
 
 ```bash
-GRADEFLOW_URL=http://localhost:8080 TEACHER_CODE='<CODIGO_DE_DOCENTE>' node ejemplo.js
+GRADEFLOW_URL=http://localhost:8080 node ejemplo.js
 ```
 
-**Navegador:** define `window.GRADEFLOW_URL` y `window.TEACHER_CODE` antes de cargar el script (por ejemplo, en la consola del navegador y pegando el archivo después). El origen de la página debe estar en `CORS_ALLOWED_ORIGINS` del servidor.
+No necesita ningún código: el código de docentes lo lee de la organización que acaba de crear. Cada ejecución crea una organización `ejemplo-...` nueva.
+
+**Navegador:** define `window.GRADEFLOW_URL` antes de cargar el script (por ejemplo, en la consola del navegador y pegando el archivo después). El origen de la página debe estar en `CORS_ALLOWED_ORIGINS` del servidor.
 
 ```js
 // GradeFlow: del registro al reporte de una entrega calificada. Node 18+ o navegador, sin dependencias.
-// Node:      GRADEFLOW_URL=http://localhost:8080 TEACHER_CODE=<código de docente> node ejemplo.js
-// Navegador: define window.GRADEFLOW_URL y window.TEACHER_CODE antes de cargar este script. El origen de
-//            la página debe estar en CORS_ALLOWED_ORIGINS del servidor.
-// Crea usuarios y datos nuevos en cada ejecución. No imprime tokens ni contraseñas.
+// Node:      GRADEFLOW_URL=http://localhost:8080 node ejemplo.js
+// Navegador: define window.GRADEFLOW_URL antes de cargar este script. El origen de la página debe estar en
+//            CORS_ALLOWED_ORIGINS del servidor.
+// Crea una organización, usuarios y datos nuevos en cada ejecución. No imprime tokens, contraseñas ni códigos.
 (() => {
   const env = (globalThis.process && globalThis.process.env) || {};
   const BASE_URL = String(globalThis.GRADEFLOW_URL || env.GRADEFLOW_URL || '').replace(/\/+$/, '');
-  const TEACHER_CODE = globalThis.TEACHER_CODE || env.TEACHER_CODE || '';
   const sleep = (ms) => new Promise((resolve) => setTimeout(resolve, ms));
   const log = (...args) => console.log(...args);
 
@@ -563,14 +688,20 @@ GRADEFLOW_URL=http://localhost:8080 TEACHER_CODE='<CODIGO_DE_DOCENTE>' node ejem
   // Textos propios para los `detail` frecuentes. Lo que no esté aquí se resuelve por código de estado.
   const TEXTOS = {
     'Invalid credentials': 'Correo o contraseña incorrectos.',
-    'Email already registered': 'Ese correo ya tiene una cuenta.',
+    'Email already registered': 'Ese correo ya tiene una cuenta en esta organización.',
     'Invalid teacher signup code': 'El código de docente no es correcto.',
+    'Organization not found': 'No existe esa organización. Revisa el enlace.',
+    'Organization is suspended': 'Tu organización está suspendida. Contacta con su administrador.',
+    'Organization slug already taken': 'Ese identificador ya está en uso; prueba otro.',
+    'Invalid organization slug': 'El identificador solo admite minúsculas, números y guiones, de 3 a 40 caracteres.',
     'Course not found': 'No existe un curso con ese código.',
     'Student is already enrolled': 'Ya estás matriculado en este curso.',
     'You already have a submission in progress for this assignment':
       'Ya tienes una entrega en evaluación. Espera a que termine para enviar otra.',
     'Assignment has no test cases or rubric yet': 'Esta tarea todavía no está lista para recibir entregas.',
     'Assignment submission deadline has passed': 'El plazo de esta tarea terminó.',
+    'Your organization has too many submissions being evaluated; try again in a few minutes':
+      'Tu organización tiene muchas entregas en evaluación. Inténtalo en unos minutos.',
     'Submission is not graded yet': 'La entrega todavía se está evaluando.',
     'Evaluation of this submission failed, so there is no report':
       'No se pudo evaluar esta entrega. No es culpa de tu código.',
@@ -581,6 +712,7 @@ GRADEFLOW_URL=http://localhost:8080 TEACHER_CODE='<CODIGO_DE_DOCENTE>' node ejem
     if (err.status === 0) return 'No hay conexión con el servidor. Revisa tu red e inténtalo de nuevo.';
     if (TEXTOS[err.detail]) return TEXTOS[err.detail];
     if (err.status === 401) return 'Tu sesión terminó. Inicia sesión otra vez.';
+    if (err.status === 402) return 'Tu organización llegó al límite de cursos de su plan.';
     if (err.status === 403) return 'No tienes permiso para hacer esto.';
     if (err.status === 404) return 'No se encontró lo que buscas.';
     if (err.status >= 500) return 'El servicio tiene un problema. Inténtalo de nuevo en unos minutos.';
@@ -620,19 +752,32 @@ GRADEFLOW_URL=http://localhost:8080 TEACHER_CODE='<CODIGO_DE_DOCENTE>' node ejem
 
   // ---- Flujo completo ------------------------------------------------------------------------------
   async function main() {
-    if (!BASE_URL || !TEACHER_CODE) throw new Error('Define GRADEFLOW_URL y TEACHER_CODE.');
+    if (!BASE_URL) throw new Error('Define GRADEFLOW_URL.');
     const run = Date.now().toString(36) + Math.random().toString(36).slice(2, 6);
     const password = 'Clave-' + run + '-Aa1!';
+    const ORG = `ejemplo-${run}`; // el slug: minúsculas, números y guiones
 
-    log('0. Servidor');
+    log('0. Servidor y planes');
     await api('GET', '/actuator/health');
+    for (const p of await api('GET', '/api/v1/public/plans')) log(`  ${p.code}: hasta ${p.maxCourses} cursos`);
 
-    log('1. Docente: registro, identidad, curso, asignación, casos y rúbrica');
+    log('1. Alta de la organización y su código de docentes');
+    const admin = await api('POST', '/api/v1/organizations', {
+      body: { organizationName: 'Colegio ' + run, slug: ORG, plan: 'PRO',
+              email: `admin.${run}@example.com`, password, fullName: 'Admin ' + run },
+    });
+    log(`  ${admin.organization.slug}: rol ${admin.user.role}, plan ${admin.organization.plan}, solicitado ${admin.organization.requestedPlan}`);
+    const org = await api('GET', '/api/v1/organization', { token: admin.accessToken });
+    log(`  cursos ${org.courses} de ${org.maxCourses}; enlace de acceso: /o/${org.slug}/login`);
+    const teacherCode = org.teacherCode; // el ADMIN lo comparte con sus docentes; no lo imprimimos
+
+    log('2. Docente: registro, identidad, curso, asignación, casos y rúbrica');
     const teacher = await api('POST', '/api/v1/auth/register', {
-      body: { email: `docente.${run}@example.com`, password, fullName: 'Docente ' + run, role: 'TEACHER', teacherCode: TEACHER_CODE },
+      body: { organization: ORG, email: `docente.${run}@example.com`, password, fullName: 'Docente ' + run, role: 'TEACHER', teacherCode },
     });
     const tt = teacher.accessToken;
-    log('  expiresIn (ms):', teacher.expiresIn, ' rol:', (await api('GET', '/api/v1/me', { token: tt })).role);
+    const me = await api('GET', '/api/v1/me', { token: tt });
+    log('  expiresIn (ms):', teacher.expiresIn, ' rol:', me.role, ' organización:', me.organizationSlug);
     const course = await api('POST', '/api/v1/courses', { token: tt, body: { name: 'Algoritmos ' + run, description: 'Curso de prueba' } });
     const assignment = await api('POST', `/api/v1/courses/${course.id}/assignments`, {
       token: tt, body: { title: 'Sumar dos números', description: 'Lee dos enteros (uno por línea) e imprime su suma.', testsWeight: 70 },
@@ -647,9 +792,9 @@ GRADEFLOW_URL=http://localhost:8080 TEACHER_CODE='<CODIGO_DE_DOCENTE>' node ejem
       { name: 'Manejo de entradas', description: 'Lee y convierte la entrada con cuidado.', maxScore: 2 },
     ] });
 
-    log('2. Estudiante: registro, matrícula y asignación');
+    log('3. Estudiante: registro, matrícula y asignación');
     const student = await api('POST', '/api/v1/auth/register', {
-      body: { email: `estudiante.${run}@example.com`, password, fullName: 'Estudiante ' + run, role: 'STUDENT' },
+      body: { organization: ORG, email: `estudiante.${run}@example.com`, password, fullName: 'Estudiante ' + run, role: 'STUDENT' },
     });
     const st = student.accessToken;
     await api('POST', '/api/v1/courses/join', { token: st, body: { inviteCode: course.inviteCode } });
@@ -658,7 +803,7 @@ GRADEFLOW_URL=http://localhost:8080 TEACHER_CODE='<CODIGO_DE_DOCENTE>' node ejem
     const detail = await api('GET', `/api/v1/assignments/${assignments[0].id}`, { token: st });
     log(`  ${detail.title}: listo=${detail.ready}, casos visibles=${detail.testCases.length}, criterios=${detail.rubric.length}`);
 
-    log('3. Estudiante: entrega de dos archivos');
+    log('4. Estudiante: entrega de dos archivos');
     const files = [
       { path: 'main.py', content: 'from utils import sumar\n\na = int(input())\nb = int(input())\nprint(sumar(a, b))\n' },
       { path: 'utils.py', content: 'def sumar(a, b):\n    return (a + b) & 0x7FFFFFFF\n' },
@@ -675,7 +820,7 @@ GRADEFLOW_URL=http://localhost:8080 TEACHER_CODE='<CODIGO_DE_DOCENTE>' node ejem
       log('  segunda entrega rechazada (409). La interfaz muestra:', mensaje(err));
     }
 
-    log('4. Estudiante: espera del resultado');
+    log('5. Estudiante: espera del resultado');
     let view = await waitForFinal(st, accepted.submissionId);
     if (view.status === 'FAILED') {
       log('  FAILED: la evaluación falló. El docente la reencola (POST /retry).');
@@ -684,10 +829,10 @@ GRADEFLOW_URL=http://localhost:8080 TEACHER_CODE='<CODIGO_DE_DOCENTE>' node ejem
     }
     if (view.status !== 'GRADED') throw new Error('La entrega terminó en ' + view.status);
 
-    log('5. Estudiante: reporte');
+    log('6. Estudiante: reporte');
     printReport(await api('GET', `/api/v1/submissions/${view.submissionId}/report`, { token: st }), view.files);
 
-    log('6. Docente: lista de entregas y reporte completo');
+    log('7. Docente: lista de entregas y reporte completo');
     const page = await api('GET', `/api/v1/assignments/${detail.id}/submissions?page=0&size=20`, { token: tt });
     for (const s of page.items) log(`  ${s.studentName}: ${s.status}, nota ${s.finalScore}`);
     log(`  total: ${page.total}`);
@@ -706,36 +851,39 @@ GRADEFLOW_URL=http://localhost:8080 TEACHER_CODE='<CODIGO_DE_DOCENTE>' node ejem
 })();
 ```
 
-Salida de referencia (con una evaluación simulada; con el worker real cambian los comentarios y las notas de la IA):
+Salida de referencia, de una ejecución contra una API y un worker locales con el sandbox real y una IA simulada (con DeepSeek cambian los puntajes y textos de la rúbrica y las anotaciones):
 
 ```text
-0. Servidor
-1. Docente: registro, identidad, curso, asignación, casos y rúbrica
-  expiresIn (ms): 86400000  rol: TEACHER
-2. Estudiante: registro, matrícula y asignación
+0. Servidor y planes
+  BASIC: hasta 4 cursos
+  PRO: hasta 15 cursos
+1. Alta de la organización y su código de docentes
+  ejemplo-mxhhg274anfx: rol ADMIN, plan BASIC, solicitado PRO
+  cursos 0 de 4; enlace de acceso: /o/ejemplo-mxhhg274anfx/login
+2. Docente: registro, identidad, curso, asignación, casos y rúbrica
+  expiresIn (ms): 86400000  rol: TEACHER  organización: ejemplo-mxhhg274anfx
+3. Estudiante: registro, matrícula y asignación
   Sumar dos números: listo=true, casos visibles=2, criterios=2
-3. Estudiante: entrega de dos archivos
+4. Estudiante: entrega de dos archivos
   aceptada: QUEUED
   segunda entrega rechazada (409). La interfaz muestra: Ya tienes una entrega en evaluación. Espera a que termine para enviar otra.
-4. Estudiante: espera del resultado
-  estado: QUEUED
+5. Estudiante: espera del resultado
   estado: RUNNING
   estado: GRADED
-5. Estudiante: reporte
-  nota final: 3.53 / 5   (pruebas 2/3)
-  caso "suma basica": pasó
-  caso "negativos": pasó
-  caso "numeros grandes": falló (oculto: solo se informa si pasó)
-  rúbrica Legibilidad: 2.5/3  El codigo es corto y claro; separar la suma en utils.py ayuda.
-  rúbrica Manejo de entradas: 1.5/2  Convierte las dos lineas a entero, pero no controla entradas invalidas.
+6. Estudiante: reporte
+  nota final: 2.37 / 5   (pruebas 1/3)
+  caso "suma básica": pasó
+  caso "negativos": falló
+     esperado "-3\n", obtenido "2147483645\n"
+  caso "números grandes": falló (oculto: solo se informa si pasó)
+  rúbrica Legibilidad: 2.4/3  Comentario de una IA simulada.
+  rúbrica Manejo de entradas: 1.6/2  Comentario de una IA simulada.
   utils.py:2 [LOGIC_ERROR] return (a + b) & 0x7FFFFFFF
-     La mascara de 31 bits recorta resultados grandes; Python no desborda enteros, asi que no la necesitas.
-  main.py:3 [STYLE] a = int(input())
-     Usa nombres que digan que representan, por ejemplo primer_sumando.
-6. Docente: lista de entregas y reporte completo
-  Estudiante mxelhontl19k: GRADED, nota 3.53
+     La mascara de 31 bits recorta los negativos y los resultados grandes; Python no desborda enteros, asi que no la necesitas.
+7. Docente: lista de entregas y reporte completo
+  Estudiante mxhhg274anfx: GRADED, nota 2.37
   total: 1
-  el docente sí ve el caso oculto "numeros grandes": entrada "2147483647\n1\n", salida "0\n"
+  el docente sí ve el caso oculto "números grandes": entrada "2147483647\n1\n", salida "0\n"
 OK
 ```
 
@@ -759,6 +907,47 @@ Otras cosas que no existen en la API y no debes asumir:
 - Ver o gestionar los estudiantes de un curso, o darlos de baja. `GET /courses/{id}` tampoco existe.
 - Reevaluar una entrega `GRADED`, o ver a la vez las entregas de todas las asignaciones.
 - Filtrar u ordenar la lista de entregas: viene por fecha, las más recientes primero.
-- Crear un `ADMIN` por la API, o pantallas de administración.
+- Crear un segundo `ADMIN` por la API, dar de baja miembros o cambiarles el rol.
 - Saber cuántos casos ocultos tiene una asignación (el estudiante solo los ve contados dentro del reporte).
 - Notificaciones por correo, perfil de usuario o cambio de contraseña.
+
+Y de las organizaciones:
+
+- **Pagos en línea o facturación:** no existen. El plan Pro se pide (`requestedPlan`) y el propietario lo activa tras cobrar por fuera. Los precios no están en la API.
+- Subdominios o dominios por organización, logotipo o colores propios: la organización se identifica solo por el slug en la ruta.
+- Una misma cuenta en varias organizaciones: son cuentas separadas, con su propia contraseña.
+- Cambiar el nombre o el slug de una organización, o borrarla.
+- Otros límites distintos del número de cursos (usuarios, entregas, almacenamiento).
+
+---
+
+## 11. Página pública de venta
+
+Una página aparte de la app de trabajo, sin sesión, para quien todavía no usa GradeFlow. Su única llamada a la API es `GET /api/v1/public/plans`; su objetivo es llevar al alta de la organización (`/registro-organizacion?plan=…`, sección 3.1). Ruta sugerida: la raíz del dominio (`/`); la app de trabajo vive en sus propias rutas (`/o/{slug}/login`, `/docente/…`).
+
+**Secciones, en este orden:**
+
+1. **Encabezado.** Qué es, en una frase concreta: «GradeFlow califica automáticamente las tareas de programación en Python de tus estudiantes: nota de 0 a 5 y comentarios sobre su código en minutos.» Botón principal «Crear mi organización» (al alta con `plan=BASIC`) y un enlace secundario «Ya tengo cuenta» (a `/login`).
+2. **Cómo funciona, en tres pasos.**
+   1. El docente crea la tarea con casos de prueba (entrada y salida esperada) y una rúbrica.
+   2. El estudiante entrega sus archivos `.py` desde el navegador.
+   3. GradeFlow ejecuta el código en un entorno aislado, una IA revisa la rúbrica y el estudiante recibe su nota con los casos que pasó y comentarios línea por línea; el docente ve todas las entregas.
+3. **Planes.** Dos tarjetas, una por elemento de `GET /api/v1/public/plans` (`[{ "code": "BASIC", "maxCourses": 4 }, { "code": "PRO", "maxCourses": 15 }]`). Cada una: nombre («Básico», «Pro»), «Hasta {maxCourses} cursos», lo que incluyen las dos por igual (docentes y estudiantes sin límite), el precio y un botón «Empezar con {plan}» que lleva al alta con `?plan=BASIC` o `?plan=PRO`. Bajo la tarjeta Pro: «Empiezas en Básico y activamos Pro al confirmar el pago.»
+4. **Preguntas frecuentes** (opcional, corto): qué lenguajes (solo Python 3), si el código del estudiante corre aislado (sí, sin red y con límites de tiempo y memoria), qué pasa al llegar al límite de cursos (no se pueden crear más hasta cambiar de plan; nada se borra) y cómo se paga (fuera de la plataforma; ver el dato de contacto).
+5. **Pie.** Contacto del propietario para pagos y dudas, y el enlace «Ya tengo cuenta».
+
+**Precios: los completa el propietario.** La API no tiene precios. Ponlos en una constante del frontend, claramente marcada, y no inventes cifras:
+
+```ts
+// PRECIOS: los completa el propietario del servicio antes de publicar. La API no los conoce.
+const PRECIOS: Record<"BASIC" | "PRO", string> = {
+  BASIC: "<PRECIO_BASIC>", // por ejemplo "USD 00 / mes"
+  PRO: "<PRECIO_PRO>",
+};
+```
+
+Mientras sigan los marcadores, muestra «Consúltanos» en lugar del precio. No anuncies un volumen de entregas o reportes («ilimitados» u otra cifra): la API limita las evaluaciones simultáneas de cada organización, y si se publica alguna cifra la decide el propietario, como los precios.
+
+**Si `GET /public/plans` falla** (servidor dormido o sin red), no dejes la sección vacía: pinta las tarjetas con los valores 4 y 15 escritos en el frontend como respaldo y vuelve a pedir los planes al recargar. La API es la fuente cuando responde.
+
+**Tono.** Frases cortas y concretas, dirigidas a docentes y coordinadores. Di lo que hace el producto y lo que cuesta; nada de promesas que el backend no cumple (no hay detección de plagio, otros lenguajes, integración con plataformas educativas ni pagos en línea; sección 10).

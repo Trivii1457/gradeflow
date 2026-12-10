@@ -1,7 +1,7 @@
 openapi: 3.0.3
 info:
   title: GradeFlow API
-  version: 1.0.0
+  version: 1.1.0
   license:
     name: MIT
     url: https://opensource.org/licenses/MIT
@@ -13,7 +13,22 @@ info:
 
 
     Autenticación: JWT en la cabecera `Authorization: Bearer <accessToken>`. Todo `/api/v1/**` la exige salvo
-    `/api/v1/auth/**`. No hay refresh token ni logout; `expiresIn` está en MILISEGUNDOS (86400000 = 24 h por defecto).
+    `/api/v1/auth/**`, `POST /api/v1/organizations` y `/api/v1/public/**`. No hay refresh token ni logout; `expiresIn`
+    está en MILISEGUNDOS (86400000 = 24 h por defecto).
+
+
+    Organizaciones: cada usuario pertenece a una organización (identificada por su `slug`) y su token solo vale para
+    ella. El mismo correo puede tener una cuenta distinta en cada organización, así que login y registro llevan el slug.
+    Un curso, asignación o entrega de otra organización responde 404, como si no existiera, y las listas solo traen
+    datos de la organización del usuario. El propietario de la plataforma (`PLATFORM_ADMIN`, sin organización) recibe
+    403 en los endpoints de cursos, asignaciones y entregas; entra por `POST /api/v1/auth/platform/login` y solo usa
+    `/api/v1/platform/**`. El `ADMIN` de una organización la gestiona en `/api/v1/organization/**`. Si el propietario
+    suspende una organización, sus usuarios no pueden iniciar sesión ni registrarse (403 `Organization is suspended`) y
+    sus tokens vigentes reciben 401 en todos los endpoints autenticados hasta que la reactive.
+
+
+    Cambios en 1.1.0: organizaciones, planes y panel del propietario. Los tokens emitidos por la 1.0.0 no llevan
+    organización y reciben 401: hay que iniciar sesión otra vez. Los datos anteriores están en la organización `demo`.
 
 
     Errores: `application/problem+json` (RFC 9457). El campo `detail` está en inglés y es estable; no lo muestres
@@ -34,6 +49,12 @@ security:
 tags:
   - name: Auth
     description: 'Registro, login e identidad.'
+  - name: Organizations
+    description: 'Alta de organizaciones y planes públicos.'
+  - name: OrganizationAdmin
+    description: 'Gestión de la propia organización (solo su ADMIN).'
+  - name: Platform
+    description: 'Panel del propietario del servicio (solo PLATFORM_ADMIN).'
   - name: Courses
     description: 'Cursos y matrículas.'
   - name: Assignments
@@ -74,10 +95,11 @@ paths:
       operationId: register
       security: []
       tags: [Auth]
-      summary: 'Registra un estudiante o un docente'
+      summary: 'Registra un estudiante o un docente en una organización'
       description: >-
-        Para `role: TEACHER` hace falta `teacherCode`, el código que el operador del despliegue entrega a los docentes.
-        `ADMIN` no se puede registrar. El correo se guarda en minúsculas. `teacherCode` se ignora si el rol es STUDENT.
+        `organization` es el slug de la organización. Para `role: TEACHER` hace falta `teacherCode`, el código de docentes
+        de esa organización (lo entrega su administrador). `ADMIN` y `PLATFORM_ADMIN` no se pueden registrar. El correo se
+        guarda en minúsculas y es único dentro de la organización. `teacherCode` se ignora si el rol es STUDENT.
       requestBody:
         required: true
         content:
@@ -92,17 +114,25 @@ paths:
         '400':
           description: >-
             Validación de campos (`email: must be a well-formed email address`, `password: size must be between 8 and 72`,
-            `fullName: must not be blank`; varios errores se unen con `; `), rol desconocido, `Password exceeds 72 bytes` o `ADMIN registration is not allowed`.
+            `fullName: must not be blank`, `organization: must not be blank`; varios errores se unen con `; `), rol desconocido,
+            `Password exceeds 72 bytes`, `ADMIN registration is not allowed` o `PLATFORM_ADMIN registration is not allowed`.
           content:
             application/problem+json:
               schema: { $ref: '#/components/schemas/ErrorResponse' }
         '403':
-          description: '`Invalid teacher signup code`: el rol es TEACHER y el código falta o no coincide.'
+          description: >-
+            `Invalid teacher signup code`: el rol es TEACHER y el código falta o no es el de esa organización.
+            `Organization is suspended`: el propietario suspendió la organización.
+          content:
+            application/problem+json:
+              schema: { $ref: '#/components/schemas/ErrorResponse' }
+        '404':
+          description: '`Organization not found`: no hay organización con ese slug.'
           content:
             application/problem+json:
               schema: { $ref: '#/components/schemas/ErrorResponse' }
         '409':
-          description: '`Email already registered`.'
+          description: '`Email already registered`: el correo ya tiene cuenta en esa organización.'
           content:
             application/problem+json:
               schema: { $ref: '#/components/schemas/ErrorResponse' }
@@ -111,7 +141,7 @@ paths:
       operationId: login
       security: []
       tags: [Auth]
-      summary: 'Autentica un usuario'
+      summary: 'Autentica un usuario de una organización'
       requestBody:
         required: true
         content:
@@ -124,12 +154,49 @@ paths:
             application/json:
               schema: { $ref: '#/components/schemas/AuthResponse' }
         '400':
+          description: 'Correo mal formado, contraseña u organización vacías.'
+          content:
+            application/problem+json:
+              schema: { $ref: '#/components/schemas/ErrorResponse' }
+        '401':
+          description: >-
+            `Invalid credentials`: la organización o el correo no existen o la contraseña no coincide (no se distingue).
+            La cuenta del propietario nunca entra por aquí.
+          content:
+            application/problem+json:
+              schema: { $ref: '#/components/schemas/ErrorResponse' }
+        '403':
+          description: '`Organization is suspended`: las credenciales son correctas pero el propietario suspendió la organización.'
+          content:
+            application/problem+json:
+              schema: { $ref: '#/components/schemas/ErrorResponse' }
+  /api/v1/auth/platform/login:
+    post:
+      operationId: platformLogin
+      security: []
+      tags: [Auth]
+      summary: 'Autentica al propietario del servicio (PLATFORM_ADMIN)'
+      description: >-
+        Sin organización. La cuenta la crea la API al arrancar a partir de `PLATFORM_ADMIN_EMAIL` y `PLATFORM_ADMIN_PASSWORD`.
+        Los usuarios de una organización nunca entran por aquí.
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema: { $ref: '#/components/schemas/PlatformLoginRequest' }
+      responses:
+        '200':
+          description: 'Token JWT emitido; `user.role` es `PLATFORM_ADMIN` y `organization` es null.'
+          content:
+            application/json:
+              schema: { $ref: '#/components/schemas/AuthResponse' }
+        '400':
           description: 'Correo mal formado o contraseña vacía.'
           content:
             application/problem+json:
               schema: { $ref: '#/components/schemas/ErrorResponse' }
         '401':
-          description: '`Invalid credentials`: el correo no existe o la contraseña no coincide (no se distingue).'
+          description: '`Invalid credentials`: el correo no es el del propietario o la contraseña no coincide.'
           content:
             application/problem+json:
               schema: { $ref: '#/components/schemas/ErrorResponse' }
@@ -146,6 +213,209 @@ paths:
             application/json:
               schema: { $ref: '#/components/schemas/Me' }
         '401': { $ref: '#/components/responses/Unauthorized' }
+  /api/v1/organizations:
+    post:
+      operationId: signupOrganization
+      security: []
+      tags: [Organizations]
+      summary: 'Da de alta una organización y su primer ADMIN'
+      description: >-
+        Crea la organización y una cuenta `ADMIN` en ella, y devuelve su sesión. El slug se guarda sin espacios laterales y
+        en minúsculas; debe tener de 3 a 40 caracteres `[a-z0-9-]`, sin guion al principio ni al final, y no puede ser una
+        palabra reservada (`admin`, `api`, `app`, `platform`, `www`). No hay cobro en línea: elegir `PRO` deja la organización en
+        `BASIC` con `requestedPlan: PRO` hasta que el propietario del servicio active el plan.
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema: { $ref: '#/components/schemas/SignupRequest' }
+      responses:
+        '201':
+          description: 'Organización creada, con la sesión de su ADMIN.'
+          content:
+            application/json:
+              schema: { $ref: '#/components/schemas/AuthResponse' }
+        '400':
+          description: 'Validación de campos (como en el registro), plan desconocido, `Invalid organization slug` o `Password exceeds 72 bytes`.'
+          content:
+            application/problem+json:
+              schema: { $ref: '#/components/schemas/ErrorResponse' }
+        '409':
+          description: '`Organization slug already taken`.'
+          content:
+            application/problem+json:
+              schema: { $ref: '#/components/schemas/ErrorResponse' }
+  /api/v1/public/plans:
+    get:
+      operationId: listPlans
+      security: []
+      tags: [Organizations]
+      summary: 'Planes disponibles y su límite de cursos'
+      description: 'Los precios no están en el backend: los pone la página de venta.'
+      responses:
+        '200':
+          description: 'Todos los planes, de menor a mayor.'
+          content:
+            application/json:
+              schema:
+                type: array
+                items: { $ref: '#/components/schemas/PlanInfo' }
+              example: [{ code: BASIC, maxCourses: 4 }, { code: PRO, maxCourses: 15 }]
+  /api/v1/organization:
+    get:
+      operationId: getOwnOrganization
+      tags: [OrganizationAdmin]
+      summary: 'La organización del ADMIN, con su plan, límite y uso de cursos'
+      responses:
+        '200':
+          description: 'Datos de la organización.'
+          content:
+            application/json:
+              schema: { $ref: '#/components/schemas/OrganizationDetails' }
+        '401': { $ref: '#/components/responses/Unauthorized' }
+        '403': { $ref: '#/components/responses/Forbidden' }
+  /api/v1/organization/teacher-code:
+    post:
+      operationId: rotateTeacherCode
+      tags: [OrganizationAdmin]
+      summary: 'Genera un código de docentes nuevo'
+      description: 'El código anterior deja de valer en ese momento; los docentes ya registrados no se ven afectados.'
+      responses:
+        '200':
+          description: 'El código nuevo.'
+          content:
+            application/json:
+              schema:
+                type: object
+                required: [teacherCode]
+                properties:
+                  teacherCode: { type: string, pattern: '^[0-9A-F]{12}$' }
+        '401': { $ref: '#/components/responses/Unauthorized' }
+        '403': { $ref: '#/components/responses/Forbidden' }
+  /api/v1/organization/members:
+    get:
+      operationId: listMembers
+      tags: [OrganizationAdmin]
+      summary: 'Miembros de la organización, del más antiguo al más reciente'
+      parameters:
+        - in: query
+          name: role
+          required: false
+          schema: { $ref: '#/components/schemas/Role' }
+          description: 'Solo los miembros con ese rol; sin él, todos.'
+      responses:
+        '200':
+          description: 'Miembros; sin paginación.'
+          content:
+            application/json:
+              schema:
+                type: array
+                items: { $ref: '#/components/schemas/Member' }
+        '400': { $ref: '#/components/responses/BadRequest' }
+        '401': { $ref: '#/components/responses/Unauthorized' }
+        '403': { $ref: '#/components/responses/Forbidden' }
+  /api/v1/organization/plan-request:
+    put:
+      operationId: requestPlan
+      tags: [OrganizationAdmin]
+      summary: 'Pide al propietario un cambio de plan'
+      description: 'El plan no cambia hasta que el propietario lo aplica. Pedir el plan actual retira la solicitud (`requestedPlan` vuelve a null).'
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema: { $ref: '#/components/schemas/PlanRequest' }
+      responses:
+        '200':
+          description: 'La organización con la solicitud actualizada.'
+          content:
+            application/json:
+              schema: { $ref: '#/components/schemas/OrganizationDetails' }
+        '400': { $ref: '#/components/responses/BadRequest' }
+        '401': { $ref: '#/components/responses/Unauthorized' }
+        '403': { $ref: '#/components/responses/Forbidden' }
+  /api/v1/platform/summary:
+    get:
+      operationId: platformSummary
+      tags: [Platform]
+      summary: 'Totales del servicio'
+      responses:
+        '200':
+          description: 'Totales de todas las organizaciones, activas o suspendidas.'
+          content:
+            application/json:
+              schema: { $ref: '#/components/schemas/PlatformSummary' }
+        '401': { $ref: '#/components/responses/Unauthorized' }
+        '403': { $ref: '#/components/responses/PlatformForbidden' }
+  /api/v1/platform/organizations:
+    get:
+      operationId: listOrganizations
+      tags: [Platform]
+      summary: 'Todas las organizaciones con su plan, estado y uso'
+      responses:
+        '200':
+          description: 'Organizaciones, de la más antigua a la más reciente; sin paginación.'
+          content:
+            application/json:
+              schema:
+                type: array
+                items: { $ref: '#/components/schemas/OrganizationRow' }
+        '401': { $ref: '#/components/responses/Unauthorized' }
+        '403': { $ref: '#/components/responses/PlatformForbidden' }
+  /api/v1/platform/organizations/{organizationId}/plan:
+    parameters:
+      - $ref: '#/components/parameters/OrganizationId'
+    put:
+      operationId: setOrganizationPlan
+      tags: [Platform]
+      summary: 'Aplica un plan y borra la solicitud pendiente'
+      description: 'Bajar de plan no borra cursos: solo impide crear más hasta quedar por debajo del límite.'
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema: { $ref: '#/components/schemas/PlanRequest' }
+      responses:
+        '200':
+          description: 'La organización actualizada.'
+          content:
+            application/json:
+              schema: { $ref: '#/components/schemas/OrganizationRow' }
+        '400': { $ref: '#/components/responses/BadRequest' }
+        '401': { $ref: '#/components/responses/Unauthorized' }
+        '403': { $ref: '#/components/responses/PlatformForbidden' }
+        '404': { $ref: '#/components/responses/OrganizationNotFound' }
+  /api/v1/platform/organizations/{organizationId}/active:
+    parameters:
+      - $ref: '#/components/parameters/OrganizationId'
+    put:
+      operationId: setOrganizationActive
+      tags: [Platform]
+      summary: 'Suspende (`active: false`) o reactiva una organización'
+      description: >-
+        Suspendida, sus usuarios reciben 403 `Organization is suspended` al iniciar sesión o registrarse y 401 con sus tokens
+        vigentes. Sus entregas pendientes no se evalúan: terminan FAILED y, tras reactivarla, se pueden reintentar con
+        `POST /api/v1/submissions/{submissionId}/retry`. No se borra nada: al reactivarla todo vuelve a funcionar,
+        también los tokens aún no expirados.
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              type: object
+              required: [active]
+              properties:
+                active: { type: boolean }
+      responses:
+        '200':
+          description: 'La organización actualizada.'
+          content:
+            application/json:
+              schema: { $ref: '#/components/schemas/OrganizationRow' }
+        '400': { $ref: '#/components/responses/BadRequest' }
+        '401': { $ref: '#/components/responses/Unauthorized' }
+        '403': { $ref: '#/components/responses/PlatformForbidden' }
+        '404': { $ref: '#/components/responses/OrganizationNotFound' }
   /api/v1/courses:
     post:
       operationId: createCourse
@@ -164,8 +434,13 @@ paths:
               schema: { $ref: '#/components/schemas/Course' }
         '400': { $ref: '#/components/responses/BadRequest' }
         '401': { $ref: '#/components/responses/Unauthorized' }
+        '402':
+          description: 'La organización ya tiene tantos cursos como permite su plan (`Plan BASIC allows at most 4 courses`, `Plan PRO allows at most 15 courses`). `title` es `Payment Required`.'
+          content:
+            application/problem+json:
+              schema: { $ref: '#/components/schemas/ErrorResponse' }
         '403':
-          description: '`Insufficient permissions`: un STUDENT no crea cursos.'
+          description: '`Insufficient permissions`: un STUDENT o el PLATFORM_ADMIN no crean cursos.'
           content:
             application/problem+json:
               schema: { $ref: '#/components/schemas/ErrorResponse' }
@@ -173,7 +448,7 @@ paths:
       operationId: listCourses
       tags: [Courses]
       summary: 'Lista los cursos del usuario'
-      description: 'Docente, los suyos. Estudiante, aquellos en los que está matriculado. ADMIN, todos. Sin paginación.'
+      description: 'Docente, los suyos. Estudiante, aquellos en los que está matriculado. ADMIN, todos los de su organización. Sin paginación.'
       responses:
         '200':
           description: 'Cursos visibles; lista vacía si no hay ninguno.'
@@ -183,6 +458,11 @@ paths:
                 type: array
                 items: { $ref: '#/components/schemas/Course' }
         '401': { $ref: '#/components/responses/Unauthorized' }
+        '403':
+          description: '`Insufficient permissions`: el PLATFORM_ADMIN no tiene cursos.'
+          content:
+            application/problem+json:
+              schema: { $ref: '#/components/schemas/ErrorResponse' }
   /api/v1/courses/join:
     post:
       operationId: joinCourse
@@ -208,7 +488,7 @@ paths:
             application/problem+json:
               schema: { $ref: '#/components/schemas/ErrorResponse' }
         '404':
-          description: '`Course not found`: ningún curso tiene ese código.'
+          description: '`Course not found`: ningún curso de la organización del estudiante tiene ese código.'
           content:
             application/problem+json:
               schema: { $ref: '#/components/schemas/ErrorResponse' }
@@ -379,9 +659,10 @@ paths:
       tags: [Submissions]
       summary: 'Entrega un proyecto Python (varios archivos) y lo encola (STUDENT o ADMIN)'
       description: >-
-        Responde 202 sin esperar la evaluación. Un estudiante solo puede tener una entrega QUEUED, RUNNING o RETRYING
-        por asignación; puede volver a entregar cuando la anterior termina en GRADED o FAILED. ADMIN no tiene ese
-        límite ni el plazo. Un docente recibe 403.
+        Responde 202 sin esperar la evaluación. Cada usuario (STUDENT o ADMIN) solo puede tener una entrega QUEUED,
+        RUNNING o RETRYING por asignación; puede volver a entregar cuando la anterior termina en GRADED o FAILED.
+        ADMIN no tiene plazo. La organización entera admite como máximo `MAX_IN_PROGRESS_PER_ORGANIZATION`
+        (30 por defecto) entregas en curso a la vez; por encima responde 429. Un docente recibe 403.
       requestBody:
         required: true
         content:
@@ -420,6 +701,13 @@ paths:
               schema: { $ref: '#/components/schemas/ErrorResponse' }
         '422':
           description: '`Assignment submission deadline has passed` (solo estudiantes).'
+          content:
+            application/problem+json:
+              schema: { $ref: '#/components/schemas/ErrorResponse' }
+        '429':
+          description: >-
+            `Your organization has too many submissions being evaluated; try again in a few minutes`: la
+            organización ya tiene el máximo de entregas QUEUED, RUNNING o RETRYING. No se guarda nada.
           content:
             application/problem+json:
               schema: { $ref: '#/components/schemas/ErrorResponse' }
@@ -549,7 +837,7 @@ paths:
             application/problem+json:
               schema: { $ref: '#/components/schemas/ErrorResponse' }
         '404':
-          description: '`Submission not found`, o `Report not found` (GRADED sin reporte; no debería ocurrir).'
+          description: '`Submission not found` (no existe o es de otra organización), o `Report not found` (GRADED sin reporte; no debería ocurrir).'
           content:
             application/problem+json:
               schema: { $ref: '#/components/schemas/ErrorResponse' }
@@ -582,6 +870,11 @@ components:
       name: submissionId
       required: true
       schema: { type: string, format: uuid }
+    OrganizationId:
+      in: path
+      name: organizationId
+      required: true
+      schema: { type: string, format: uuid }
   responses:
     BadRequest:
       description: 'Validación de campos (`campo: mensaje`, unidos con `; `), cuerpo ilegible (`Failed to read request`) o UUID mal formado (`Failed to convert ''<param>'' with value: ''<v>''`).'
@@ -589,40 +882,159 @@ components:
         application/problem+json:
           schema: { $ref: '#/components/schemas/ErrorResponse' }
     Unauthorized:
-      description: 'Falta el token, está mal formado, expiró o su firma no es válida. Cuerpo `{status, detail}` con `Authentication required`.'
+      description: 'Falta el token, está mal formado, expiró, su firma no es válida, no trae organización (tokens anteriores a las organizaciones) o su organización está suspendida. Cuerpo `{status, detail}` con `Authentication required`.'
       content:
         application/problem+json:
           schema: { $ref: '#/components/schemas/ErrorResponse' }
           example: { status: 401, detail: Authentication required }
+    Forbidden:
+      description: '`Insufficient permissions`: solo el ADMIN de la organización (ni TEACHER, ni STUDENT, ni PLATFORM_ADMIN).'
+      content:
+        application/problem+json:
+          schema: { $ref: '#/components/schemas/ErrorResponse' }
+    PlatformForbidden:
+      description: '`Insufficient permissions`: solo el propietario del servicio (PLATFORM_ADMIN).'
+      content:
+        application/problem+json:
+          schema: { $ref: '#/components/schemas/ErrorResponse' }
+    OrganizationNotFound:
+      description: '`Organization not found`: no hay organización con ese id.'
+      content:
+        application/problem+json:
+          schema: { $ref: '#/components/schemas/ErrorResponse' }
     NotFound:
-      description: 'El recurso no existe (`Course not found`, `Assignment not found`, `Submission not found`).'
+      description: 'El recurso no existe o es de otra organización (`Course not found`, `Assignment not found`, `Submission not found`).'
       content:
         application/problem+json:
           schema: { $ref: '#/components/schemas/ErrorResponse' }
   schemas:
     RegisterRequest:
       type: object
-      required: [email, password, fullName, role]
+      required: [organization, email, password, fullName, role]
       properties:
+        organization: { type: string, description: 'Slug de la organización; se compara sin espacios laterales y en minúsculas.' }
         email: { type: string, format: email, description: 'Sin espacios laterales; se guarda en minúsculas.' }
         password: { type: string, minLength: 8, maxLength: 72, format: password }
         fullName: { type: string, minLength: 1, maxLength: 255, description: 'No puede ser solo espacios.' }
         role: { type: string, enum: [STUDENT, TEACHER] }
-        teacherCode: { type: string, description: 'Obligatorio si role es TEACHER.' }
+        teacherCode: { type: string, description: 'Obligatorio si role es TEACHER: el código de docentes de la organización.' }
+    SignupRequest:
+      type: object
+      required: [organizationName, slug, plan, email, password, fullName]
+      properties:
+        organizationName: { type: string, minLength: 1, maxLength: 255 }
+        slug: { type: string, minLength: 3, maxLength: 40, pattern: '^[a-z0-9][a-z0-9-]*[a-z0-9]$', description: 'Se normaliza (sin espacios laterales, minúsculas) antes de validar.' }
+        plan: { $ref: '#/components/schemas/Plan' }
+        email: { type: string, format: email, description: 'Correo del primer ADMIN; se guarda en minúsculas.' }
+        password: { type: string, minLength: 8, maxLength: 72, format: password }
+        fullName: { type: string, minLength: 1, maxLength: 255 }
     LoginRequest:
       type: object
-      required: [email, password]
+      required: [organization, email, password]
       properties:
+        organization: { type: string, description: 'Slug de la organización.' }
         email: { type: string, format: email }
         password: { type: string, format: password }
     AuthResponse:
       type: object
-      required: [accessToken, tokenType, expiresIn, user]
+      required: [accessToken, tokenType, expiresIn, user, organization]
       properties:
         accessToken: { type: string, description: 'JWT. Va en `Authorization Bearer`.' }
         tokenType: { type: string, enum: [Bearer] }
         expiresIn: { type: integer, format: int64, description: 'Vigencia del token en MILISEGUNDOS (86400000 = 24 h por defecto).' }
         user: { $ref: '#/components/schemas/User' }
+        organization:
+          type: object
+          allOf: [{ $ref: '#/components/schemas/Organization' }]
+          nullable: true
+          description: 'null solo en la sesión del propietario (`POST /api/v1/auth/platform/login`).'
+    PlatformLoginRequest:
+      type: object
+      required: [email, password]
+      properties:
+        email: { type: string, format: email }
+        password: { type: string, format: password }
+    OrganizationDetails:
+      type: object
+      required: [id, name, slug, plan, requestedPlan, maxCourses, courses, teacherCode, active]
+      properties:
+        id: { type: string, format: uuid }
+        name: { type: string }
+        slug: { type: string }
+        plan: { $ref: '#/components/schemas/Plan' }
+        requestedPlan:
+          type: string
+          allOf: [{ $ref: '#/components/schemas/Plan' }]
+          nullable: true
+          description: 'Plan pedido que el propietario aún no ha aplicado; null si no hay solicitud.'
+        maxCourses: { type: integer, description: 'Límite de cursos del plan actual.' }
+        courses: { type: integer, format: int64, description: 'Cursos que tiene ahora la organización.' }
+        teacherCode: { type: string, description: 'Código que piden los docentes al registrarse.' }
+        active: { type: boolean, description: 'false si el propietario la suspendió.' }
+    PlanRequest:
+      type: object
+      required: [plan]
+      properties:
+        plan: { $ref: '#/components/schemas/Plan' }
+    Member:
+      type: object
+      required: [id, email, fullName, role, createdAt]
+      properties:
+        id: { type: string, format: uuid }
+        email: { type: string, format: email }
+        fullName: { type: string }
+        role: { $ref: '#/components/schemas/Role' }
+        createdAt: { type: string, format: date-time }
+    PlatformSummary:
+      type: object
+      required: [organizations, users, courses, submissions, pendingPlanRequests]
+      properties:
+        organizations: { type: integer, format: int64 }
+        users: { type: integer, format: int64, description: 'Usuarios de organizaciones; no cuenta al propietario.' }
+        courses: { type: integer, format: int64 }
+        submissions: { type: integer, format: int64 }
+        pendingPlanRequests: { type: integer, format: int64, description: 'Organizaciones con `requestedPlan` distinto de null.' }
+    OrganizationRow:
+      type: object
+      required: [id, name, slug, plan, requestedPlan, active, createdAt, admins, teachers, students, courses, submissions]
+      properties:
+        id: { type: string, format: uuid }
+        name: { type: string }
+        slug: { type: string }
+        plan: { $ref: '#/components/schemas/Plan' }
+        requestedPlan:
+          type: string
+          allOf: [{ $ref: '#/components/schemas/Plan' }]
+          nullable: true
+        active: { type: boolean }
+        createdAt: { type: string, format: date-time }
+        admins: { type: integer, format: int64 }
+        teachers: { type: integer, format: int64 }
+        students: { type: integer, format: int64 }
+        courses: { type: integer, format: int64 }
+        submissions: { type: integer, format: int64 }
+    Organization:
+      type: object
+      required: [id, name, slug, plan, requestedPlan]
+      properties:
+        id: { type: string, format: uuid }
+        name: { type: string }
+        slug: { type: string }
+        plan: { $ref: '#/components/schemas/Plan' }
+        requestedPlan:
+          type: string
+          allOf: [{ $ref: '#/components/schemas/Plan' }]
+          nullable: true
+          description: 'Plan pedido que el propietario aún no ha aplicado; null si no hay solicitud.'
+    Plan:
+      type: string
+      enum: [BASIC, PRO]
+    PlanInfo:
+      type: object
+      required: [code, maxCourses]
+      properties:
+        code: { $ref: '#/components/schemas/Plan' }
+        maxCourses: { type: integer }
     User:
       type: object
       required: [id, email, fullName, role]
@@ -633,14 +1045,17 @@ components:
         role: { $ref: '#/components/schemas/Role' }
     Me:
       type: object
-      required: [id, email, role]
+      required: [id, email, role, organizationId, organizationSlug]
       properties:
         id: { type: string, format: uuid }
         email: { type: string, format: email }
         role: { $ref: '#/components/schemas/Role' }
+        organizationId: { type: string, format: uuid, nullable: true, description: 'null solo para PLATFORM_ADMIN.' }
+        organizationSlug: { type: string, nullable: true, description: 'null solo para PLATFORM_ADMIN.' }
     Role:
       type: string
-      enum: [ADMIN, TEACHER, STUDENT]
+      enum: [ADMIN, TEACHER, STUDENT, PLATFORM_ADMIN]
+      description: 'ADMIN administra su organización; PLATFORM_ADMIN es el propietario del servicio y no pertenece a ninguna.'
     CourseRequest:
       type: object
       required: [name]

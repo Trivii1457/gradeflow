@@ -40,6 +40,8 @@ public interface SubmissionRepository extends JpaRepository<Submission, UUID> {
     boolean existsByAssignmentIdAndStudentIdAndStatusIn(UUID assignmentId, UUID studentId,
                                                         Collection<SubmissionStatus> statuses);
 
+    long countByOrganizationIdAndStatusIn(UUID organizationId, Collection<SubmissionStatus> statuses);
+
     Page<SubmissionSummary> findSummariesByAssignmentId(UUID assignmentId, Pageable page);
 
     Page<SubmissionSummary> findSummariesByAssignmentIdAndStudentId(UUID assignmentId, UUID studentId, Pageable page);

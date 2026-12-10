@@ -21,8 +21,8 @@ public class ReportService {
 
     /** Replaces the report the submission already has; joins the caller's transaction. */
     @Transactional
-    public void save(UUID submissionId, Report report) {
-        reports.save(new ReportEntity(submissionId, report));
+    public void save(UUID submissionId, UUID organizationId, Report report) {
+        reports.save(new ReportEntity(submissionId, organizationId, report));
     }
 
     /** Returns null when the submission has no report. A GRADED report never changes, so the cache needs no eviction. */

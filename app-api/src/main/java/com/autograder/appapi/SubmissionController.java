@@ -137,6 +137,7 @@ public class SubmissionController {
                 Sort.by(Sort.Order.desc("createdAt"), Sort.Order.asc("id"))));
         Map<UUID, String> names = user.role() == UserRole.STUDENT ? Map.of()
                 : users.findAllById(found.map(SubmissionSummary::getStudentId).filter(Objects::nonNull).toSet()).stream()
+                        .filter(u -> user.organizationId().equals(u.getOrganizationId()))
                         .collect(Collectors.toMap(User::getId, User::getFullName));
         Map<UUID, BigDecimal> scores = reports.scores(found.map(SubmissionSummary::getId).getContent());
         return new SubmissionPage(found.map(s -> new SubmissionItem(s.getId(), s.getStudentId(),

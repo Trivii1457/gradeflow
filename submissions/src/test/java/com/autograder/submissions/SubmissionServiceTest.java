@@ -33,6 +33,8 @@ import org.springframework.dao.DataIntegrityViolationException;
 @MockitoSettings(strictness = Strictness.LENIENT)
 class SubmissionServiceTest {
 
+    static final UUID ORG = UUID.randomUUID();
+
     @Mock SubmissionRepository submissions;
     @Mock AssignmentRepository assignments;
     @Mock CourseService courses;
@@ -40,12 +42,12 @@ class SubmissionServiceTest {
     SubmissionService service;
     Assignment assignment;
     final UUID assignmentId = UUID.randomUUID();
-    final AuthenticatedUser student = new AuthenticatedUser(UUID.randomUUID(), "s@example.com", UserRole.STUDENT);
+    final AuthenticatedUser student = new AuthenticatedUser(UUID.randomUUID(), "s@example.com", UserRole.STUDENT, ORG, "org");
     final Map<String, String> main = Map.of("main.py", "print('hi')");
 
     @BeforeEach
     void setUp() {
-        service = new SubmissionService(submissions, assignments, courses);
+        service = new SubmissionService(submissions, assignments, courses, 2);
         assignment = mock(Assignment.class);
         when(assignment.isReady()).thenReturn(true);
         when(assignment.getLanguage()).thenReturn("PYTHON");
@@ -63,11 +65,14 @@ class SubmissionServiceTest {
 
     @Test
     void registersValidSubmissionAsQueued() {
+        UUID assignmentOrganization = UUID.randomUUID();
+        when(assignment.getOrganizationId()).thenReturn(assignmentOrganization);
         Submission result = service.register(assignmentId, main, student);
 
         assertThat(result.getStatus()).isEqualTo(SubmissionStatus.QUEUED);
         assertThat(result.getFiles()).isEqualTo(main);
         assertThat(result.getStudentId()).isEqualTo(student.userId());
+        assertThat(result.getOrganizationId()).isEqualTo(assignmentOrganization); // owned like its assignment
     }
 
     @Test
@@ -150,12 +155,12 @@ class SubmissionServiceTest {
     @Test
     void requeueIsForTheCourseTeacherOrAdminOnly() {
         UUID id = UUID.randomUUID();
-        Submission own = new Submission(assignmentId, student.userId(), main, true);
+        Submission own = new Submission(ORG, assignmentId, student.userId(), main, true);
         when(submissions.findById(id)).thenReturn(java.util.Optional.of(own));
         assertThatThrownBy(() -> service.requeue(id, student))
                 .isInstanceOfSatisfying(BusinessException.class, e -> assertThat(e.getStatus()).isEqualTo(403));
 
-        AuthenticatedUser admin = new AuthenticatedUser(UUID.randomUUID(), "a@example.com", UserRole.ADMIN);
+        AuthenticatedUser admin = new AuthenticatedUser(UUID.randomUUID(), "a@example.com", UserRole.ADMIN, ORG, "org");
         when(submissions.requeue(eq(id), any(), any())).thenReturn(0);
         assertThatThrownBy(() -> service.requeue(id, admin))
                 .isInstanceOfSatisfying(BusinessException.class, e -> assertThat(e.getStatus()).isEqualTo(409));
@@ -183,7 +188,7 @@ class SubmissionServiceTest {
     void studentPastDueDateGets422ButAdminIsAccepted() {
         when(assignment.getDueDate()).thenReturn(java.time.Instant.now().minusSeconds(60));
         assertStatus(main, 422);
-        AuthenticatedUser admin = new AuthenticatedUser(UUID.randomUUID(), "a@example.com", UserRole.ADMIN);
+        AuthenticatedUser admin = new AuthenticatedUser(UUID.randomUUID(), "a@example.com", UserRole.ADMIN, ORG, "org");
         when(courses.assignment(admin, assignmentId)).thenReturn(assignment);
         assertThat(service.register(assignmentId, main, admin).getStatus()).isEqualTo(SubmissionStatus.QUEUED);
     }
@@ -200,16 +205,28 @@ class SubmissionServiceTest {
     }
 
     @Test
-    void adminIsNotLimitedByInProgressRule() {
-        AuthenticatedUser admin = new AuthenticatedUser(UUID.randomUUID(), "a@example.com", UserRole.ADMIN);
+    void adminIsLimitedByInProgressRuleToo() {
+        AuthenticatedUser admin = new AuthenticatedUser(UUID.randomUUID(), "a@example.com", UserRole.ADMIN, ORG, "org");
         when(courses.assignment(admin, assignmentId)).thenReturn(assignment);
-        when(submissions.existsByAssignmentIdAndStudentIdAndStatusIn(any(), any(), any())).thenReturn(true);
-        assertThat(service.register(assignmentId, main, admin).getStatus()).isEqualTo(SubmissionStatus.QUEUED);
+        when(submissions.existsByAssignmentIdAndStudentIdAndStatusIn(assignmentId, admin.userId(),
+                List.of(SubmissionStatus.QUEUED, SubmissionStatus.RUNNING, SubmissionStatus.RETRYING))).thenReturn(true);
+        assertThatThrownBy(() -> service.register(assignmentId, main, admin))
+                .isInstanceOfSatisfying(BusinessException.class, e -> assertThat(e.getStatus()).isEqualTo(409));
+    }
+
+    @Test
+    void organizationAtTheInProgressCapGets429() {
+        when(assignment.getOrganizationId()).thenReturn(ORG);
+        when(submissions.countByOrganizationIdAndStatusIn(ORG,
+                List.of(SubmissionStatus.QUEUED, SubmissionStatus.RUNNING, SubmissionStatus.RETRYING))).thenReturn(2L);
+        assertStatus(main, 429);
+        when(submissions.countByOrganizationIdAndStatusIn(any(), any())).thenReturn(1L);
+        assertThat(service.register(assignmentId, main, student).getStatus()).isEqualTo(SubmissionStatus.QUEUED);
     }
 
     @Test
     void rejectsTeacher() {
-        AuthenticatedUser teacher = new AuthenticatedUser(UUID.randomUUID(), "t@example.com", UserRole.TEACHER);
+        AuthenticatedUser teacher = new AuthenticatedUser(UUID.randomUUID(), "t@example.com", UserRole.TEACHER, ORG, "org");
         assertThatThrownBy(() -> service.register(assignmentId, main, teacher))
                 .isInstanceOfSatisfying(BusinessException.class, e -> assertThat(e.getStatus()).isEqualTo(403));
     }

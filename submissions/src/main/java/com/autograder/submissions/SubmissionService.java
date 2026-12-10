@@ -16,6 +16,7 @@ import java.util.Map;
 import java.util.UUID;
 import java.util.regex.Pattern;
 import org.hibernate.exception.ConstraintViolationException;
+import org.springframework.beans.factory.annotation.Value;
 import org.springframework.dao.DataIntegrityViolationException;
 import org.springframework.data.domain.Page;
 import org.springframework.data.domain.Pageable;
@@ -36,12 +37,14 @@ public class SubmissionService {
     private final SubmissionRepository submissions;
     private final AssignmentRepository assignments;
     private final CourseService courses;
+    private final int maxInProgressPerOrganization;
 
-    public SubmissionService(SubmissionRepository submissions,
-                             AssignmentRepository assignments, CourseService courses) {
+    public SubmissionService(SubmissionRepository submissions, AssignmentRepository assignments, CourseService courses,
+                             @Value("${submissions.max-in-progress-per-organization:30}") int maxInProgressPerOrganization) {
         this.submissions = submissions;
         this.assignments = assignments;
         this.courses = courses;
+        this.maxInProgressPerOrganization = maxInProgressPerOrganization;
     }
 
     @Transactional
@@ -61,13 +64,19 @@ public class SubmissionService {
             throw new BusinessException(422, "Assignment submission deadline has passed");
         }
         validate(files);
-        if (student && submissions.existsByAssignmentIdAndStudentIdAndStatusIn(
-                assignmentId, user.userId(), IN_PROGRESS)) {
+        if (submissions.existsByAssignmentIdAndStudentIdAndStatusIn(assignmentId, user.userId(), IN_PROGRESS)) {
             throw inProgress();
+        }
+        // ponytail: two simultaneous requests can both pass at cap - 1; add a lock if that overshoot ever matters.
+        if (submissions.countByOrganizationIdAndStatusIn(assignment.getOrganizationId(), IN_PROGRESS)
+                >= maxInProgressPerOrganization) {
+            throw new BusinessException(429,
+                    "Your organization has too many submissions being evaluated; try again in a few minutes");
         }
         try {
             // Flush now so the partial unique index catches two simultaneous requests.
-            return submissions.saveAndFlush(new Submission(assignmentId, user.userId(), Map.copyOf(files), student));
+            return submissions.saveAndFlush(new Submission(assignment.getOrganizationId(), assignmentId,
+                    user.userId(), Map.copyOf(files), true));
         } catch (DataIntegrityViolationException e) {
             if (violates(e, IN_PROGRESS_INDEX)) {
                 throw inProgress();
@@ -153,21 +162,24 @@ public class SubmissionService {
                 : submissions.findSummariesByAssignmentId(assignmentId, page);
     }
 
-    @Transactional(readOnly = true)
-    public Submission get(UUID submissionId) {
+    private Submission get(UUID submissionId) {
         return submissions.findById(submissionId)
                 .orElseThrow(() -> SubmissionException.notFound("Submission not found"));
     }
 
     @Transactional(readOnly = true)
     public Submission get(UUID submissionId, AuthenticatedUser user) {
+        CourseService.requireOrganization(user);
         Submission submission = get(submissionId);
+        if (!submission.getOrganizationId().equals(user.organizationId())) {
+            throw SubmissionException.notFound("Submission not found");
+        }
         if (user.role() == UserRole.ADMIN) {
             return submission;
         }
         Assignment assignment = assignments.findById(submission.getAssignmentId())
                 .orElseThrow(() -> SubmissionException.notFound("Assignment not found"));
-        Course course = assignment.getCourseId() == null ? null : courses.course(assignment.getCourseId());
+        Course course = assignment.getCourseId() == null ? null : courses.course(user, assignment.getCourseId());
         boolean allowed = user.role() == UserRole.STUDENT && user.userId().equals(submission.getStudentId())
                 || user.role() == UserRole.TEACHER && course != null && user.userId().equals(course.getTeacherId());
         if (!allowed) {

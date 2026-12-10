@@ -19,6 +19,9 @@ public class Submission {
     @Id
     private UUID id;
 
+    @Column(name = "organization_id", nullable = false)
+    private UUID organizationId;
+
     @Column(name = "assignment_id", nullable = false)
     private UUID assignmentId;
 
@@ -30,7 +33,10 @@ public class Submission {
     @Column(nullable = false)
     private Map<String, String> files;
 
-    /** True for student submissions: the database allows one in-progress submission per student and assignment. */
+    /**
+     * True for every submission made through the API (older admin rows are false): the database allows one
+     * in-progress limited submission per user and assignment.
+     */
     @Column(nullable = false)
     private boolean limited;
 
@@ -47,8 +53,10 @@ public class Submission {
     protected Submission() {
     }
 
-    public Submission(UUID assignmentId, UUID studentId, Map<String, String> files, boolean limited) {
+    public Submission(UUID organizationId, UUID assignmentId, UUID studentId, Map<String, String> files,
+                      boolean limited) {
         this.id = UUID.randomUUID();
+        this.organizationId = organizationId;
         this.assignmentId = assignmentId;
         this.studentId = studentId;
         this.files = files;
@@ -60,6 +68,10 @@ public class Submission {
 
     public UUID getId() {
         return id;
+    }
+
+    public UUID getOrganizationId() {
+        return organizationId;
     }
 
     public UUID getAssignmentId() {
