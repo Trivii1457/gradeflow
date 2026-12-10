@@ -7,6 +7,7 @@ import org.springframework.data.jpa.repository.JpaRepository;
 
 public interface UserRepository extends JpaRepository<User, UUID> {
     Optional<User> findByOrganizationIdAndEmail(UUID organizationId, String email);
+    List<User> findByEmailAndOrganizationIdIsNotNull(String email);
     boolean existsByOrganizationIdAndEmail(UUID organizationId, String email);
     List<User> findByOrganizationIdOrderByCreatedAtAsc(UUID organizationId);
 

@@ -24,7 +24,7 @@ public class AuthController {
         this.auth = auth;
     }
 
-    public record AuthRequest(@NotBlank String organization, @Email @NotBlank String email,
+    public record AuthRequest(String organization, @Email @NotBlank String email,
                               @NotBlank String password) { }
 
     public record RegisterRequest(@NotBlank String organization, @Email @NotBlank String email,
