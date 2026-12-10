@@ -6,7 +6,9 @@ import java.util.UUID;
 import org.springframework.data.jpa.repository.JpaRepository;
 
 public interface CourseRepository extends JpaRepository<Course, UUID> {
-    Optional<Course> findByInviteCode(String inviteCode);
+    Optional<Course> findByInviteCodeAndOrganizationId(String inviteCode, UUID organizationId);
+    List<Course> findByOrganizationId(UUID organizationId);
+    long countByOrganizationId(UUID organizationId);
     List<Course> findByTeacherId(UUID teacherId);
     boolean existsByInviteCode(String inviteCode);
 }

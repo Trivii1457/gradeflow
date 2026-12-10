@@ -22,6 +22,9 @@ public class Assignment {
     @Id
     private UUID id;
 
+    @Column(name = "organization_id", nullable = false)
+    private UUID organizationId;
+
     @Column(nullable = false)
     private String title;
 
@@ -54,13 +57,10 @@ public class Assignment {
     protected Assignment() {
     }
 
-    public Assignment(UUID id, String name, String language, Instant createdAt) {
-        this(id, null, name, "", language, null, createdAt);
-    }
-
-    public Assignment(UUID id, UUID courseId, String title, String description, String language,
+    public Assignment(UUID id, UUID organizationId, UUID courseId, String title, String description, String language,
                       Instant dueDate, Instant createdAt) {
         this.id = id;
+        this.organizationId = organizationId;
         this.courseId = courseId;
         this.title = title;
         this.description = description;
@@ -71,6 +71,10 @@ public class Assignment {
 
     public UUID getId() {
         return id;
+    }
+
+    public UUID getOrganizationId() {
+        return organizationId;
     }
 
     public String getName() {

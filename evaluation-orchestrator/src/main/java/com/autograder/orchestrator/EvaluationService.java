@@ -4,6 +4,7 @@ import com.autograder.assignments.Assignment;
 import com.autograder.assignments.AssignmentRepository;
 import com.autograder.grading.Grader;
 import com.autograder.grading.ReportService;
+import com.autograder.identity.OrganizationRepository;
 import com.autograder.sandbox.SandboxExecutor;
 import com.autograder.sandbox.SandboxResult;
 import com.autograder.shared.contracts.AiEvaluationPort;
@@ -30,16 +31,18 @@ public class EvaluationService {
 
     private final SubmissionRepository submissions;
     private final AssignmentRepository assignments;
+    private final OrganizationRepository organizations;
     private final SandboxExecutor sandbox;
     private final AiEvaluationPort ai;
     private final ReportService reports;
     private final TransactionTemplate transaction;
 
     public EvaluationService(SubmissionRepository submissions, AssignmentRepository assignments,
-                             SandboxExecutor sandbox, AiEvaluationPort ai, ReportService reports,
-                             TransactionTemplate transaction) {
+                             OrganizationRepository organizations, SandboxExecutor sandbox, AiEvaluationPort ai,
+                             ReportService reports, TransactionTemplate transaction) {
         this.submissions = submissions;
         this.assignments = assignments;
+        this.organizations = organizations;
         this.sandbox = sandbox;
         this.ai = ai;
         this.reports = reports;
@@ -53,6 +56,11 @@ public class EvaluationService {
         Submission submission = submissions.findById(submissionId).orElse(null);
         if (submission == null) {
             log.warn("Evaluation skipped: submission {} not found", submissionId);
+            return;
+        }
+        if (organizations.existsByIdAndActiveFalse(submission.getOrganizationId())) {
+            log.warn("Submission {} failed: its organization is suspended", submissionId);
+            move(submissionId, SubmissionStatus.FAILED);
             return;
         }
         if (move(submissionId, SubmissionStatus.RUNNING) == 0) {
@@ -81,7 +89,7 @@ public class EvaluationService {
                     log.info("Report of submission {} dropped: another worker finished it first", submissionId);
                     return;
                 }
-                reports.save(submissionId, report);
+                reports.save(submissionId, submission.getOrganizationId(), report);
             });
         } catch (RuntimeException e) {
             log.error("Evaluation of submission {} failed: {}", submissionId, e.toString());

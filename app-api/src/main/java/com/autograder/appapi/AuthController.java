@@ -24,26 +24,36 @@ public class AuthController {
         this.auth = auth;
     }
 
-    public record AuthRequest(@Email @NotBlank String email, @NotBlank String password) { }
+    public record AuthRequest(@NotBlank String organization, @Email @NotBlank String email,
+                              @NotBlank String password) { }
 
-    public record RegisterRequest(@Email @NotBlank String email, @NotBlank @Size(min = 8, max = 72) String password,
+    public record RegisterRequest(@NotBlank String organization, @Email @NotBlank String email,
+                                  @NotBlank @Size(min = 8, max = 72) String password,
                                   @NotBlank @Size(max = 255) String fullName, @NotNull UserRole role, String teacherCode) { }
 
+    public record PlatformLoginRequest(@Email @NotBlank String email, @NotBlank String password) { }
+
     public record AuthResponse(String accessToken, String tokenType, long expiresIn,
-                               AuthService.UserView user) { }
+                               AuthService.UserView user, AuthService.OrganizationView organization) { }
 
     @PostMapping("/register")
     public ResponseEntity<AuthResponse> register(@Valid @RequestBody RegisterRequest request) {
-        return ResponseEntity.status(HttpStatus.CREATED).body(response(auth.register(
+        return ResponseEntity.status(HttpStatus.CREATED).body(response(auth.register(request.organization(),
                 request.email(), request.password(), request.fullName(), request.role(), request.teacherCode())));
     }
 
     @PostMapping("/login")
     public AuthResponse login(@Valid @RequestBody AuthRequest request) {
-        return response(auth.login(request.email(), request.password()));
+        return response(auth.login(request.organization(), request.email(), request.password()));
     }
 
-    private AuthResponse response(AuthService.AuthResult result) {
-        return new AuthResponse(result.accessToken(), "Bearer", result.expiresIn(), result.user());
+    @PostMapping("/platform/login")
+    public AuthResponse platformLogin(@Valid @RequestBody PlatformLoginRequest request) {
+        return response(auth.platformLogin(request.email(), request.password()));
+    }
+
+    static AuthResponse response(AuthService.AuthResult result) {
+        return new AuthResponse(result.accessToken(), "Bearer", result.expiresIn(), result.user(),
+                result.organization());
     }
 }

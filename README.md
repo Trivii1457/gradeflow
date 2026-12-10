@@ -1,14 +1,16 @@
 # GradeFlow Backend
 
-GradeFlow califica código Python automáticamente. Un docente crea cursos y asignaciones con casos de prueba y rúbrica; un estudiante entrega uno o varios archivos `.py`; un worker los ejecuta en un sandbox, una IA (DeepSeek) evalúa la rúbrica y la API entrega una nota de 0 a 5 con reporte y anotaciones por línea.
+GradeFlow califica código Python automáticamente para varias instituciones a la vez. Cada organización (un colegio, una universidad) se da de alta sola, elige un plan y tiene sus propios usuarios y datos. Un docente crea cursos y asignaciones con casos de prueba y rúbrica; un estudiante entrega uno o varios archivos `.py`; un worker los ejecuta en un sandbox, una IA (DeepSeek) evalúa la rúbrica y la API entrega una nota de 0 a 5 con reporte y anotaciones por línea.
 
 ## Estado actual
 
 El backend del MVP está completo y listo para desplegarse en Railway:
 
-- Registro y login con JWT; roles `ADMIN`, `TEACHER` y `STUDENT`. Los docentes se registran con un código de docente.
+- Organizaciones: alta pública (`POST /api/v1/organizations`), login y registro por organización (su `slug`), código de docentes propio de cada organización y planes `BASIC` (4 cursos) y `PRO` (15 cursos). Sin cobro en línea: elegir Pro deja una solicitud que el propietario aplica.
+- Aislamiento entre organizaciones en dos capas: la aplicación responde 404 a lo ajeno y PostgreSQL lo impone con seguridad por filas (RLS). Detalle en [docs/architecture.md](docs/architecture.md#organizaciones-y-aislamiento).
+- Registro y login con JWT; roles `ADMIN` (administra su organización), `TEACHER`, `STUDENT` y `PLATFORM_ADMIN` (el propietario del servicio, con su panel en `/api/v1/platform/**`).
 - Cursos con código de invitación, matrículas y asignaciones con casos de prueba (visibles y ocultos), rúbrica y peso de las pruebas.
-- Entregas de varios archivos, una en curso por estudiante y asignación; lista paginada con la nota final.
+- Entregas de varios archivos, una en curso por usuario y asignación y un máximo de entregas en curso por organización; lista paginada con la nota final.
 - Evaluación asíncrona (RabbitMQ y `app-worker`): sandbox Docker en local o VMs de Railway en producción, revisión por IA, nota y reporte con anotaciones. Reintentos, cola de mensajes fallidos y reencolado por el docente.
 - Reporte en caché (Redis, opcional), errores `application/problem+json` y CORS configurable.
 
@@ -34,13 +36,15 @@ make worker                                            # app-worker; exige DEEPS
 
 `make infra-up` usa los valores por defecto; si cambiaste puertos o credenciales en `.env`, usa `docker compose --env-file .env -f infra/docker-compose.yml up -d`. Sin `make`, ejecuta `./gradlew :app-api:bootRun` y `./gradlew :app-worker:bootRun`.
 
-Comprueba la instancia completa con la prueba de humo (necesita `bash`, `curl` y `jq`); imprime `OK` si todo pasa:
+Comprueba la instancia completa con la prueba de humo (necesita `bash`, `curl` y `jq`, y el worker corriendo); imprime `OK` si todo pasa. No pide ningún código: da de alta dos organizaciones nuevas, recorre el flujo en la primera y comprueba que la segunda no ve sus datos.
 
 ```bash
-read -rs -p 'TEACHER_SIGNUP_CODE: ' TEACHER_SIGNUP_CODE && echo   # no queda en el historial
-export TEACHER_SIGNUP_CODE
 bash scripts/smoke.sh http://localhost:8080
 ```
+
+**Cuenta del propietario.** Define `PLATFORM_ADMIN_EMAIL` y `PLATFORM_ADMIN_PASSWORD` en `.env` (o en el entorno) y reinicia la API: la crea al arrancar. Inicia sesión con `POST /api/v1/auth/platform/login` (`{ "email", "password" }`), no con el login de las organizaciones.
+
+**Actualizar desde la versión sin organizaciones.** La API aplica las migraciones V7 y V8 al arrancar: los datos y usuarios existentes pasan a la organización `demo` (plan `PRO`) y todos los tokens anteriores dejan de valer (401), así que hay que iniciar sesión otra vez con la organización `demo`. Su código de docentes lo generó la migración: su `ADMIN` debe crear uno nuevo con `POST /api/v1/organization/teacher-code` antes de repartirlo.
 
 ## Variables de entorno
 
@@ -49,9 +53,11 @@ Se leen del entorno o de `../.env`. [`.env.example`](.env.example) trae los valo
 | Variable | Usada por | Por defecto | Descripción |
 |---|---|---|---|
 | `JWT_SECRET` | api | **obligatoria** | Secreto HMAC de al menos 32 bytes. Sin ella la API no arranca. |
-| `TEACHER_SIGNUP_CODE` | api | **obligatoria** | Código que los docentes envían como `teacherCode` al registrarse. Vacío: nadie puede registrarse como docente. |
+| `PLATFORM_ADMIN_EMAIL`, `PLATFORM_ADMIN_PASSWORD` | api | vacías | Cuenta del propietario (`PLATFORM_ADMIN`). Las dos o ninguna: si solo hay una, el correo no es válido o la contraseña no tiene de 8 a 72 bytes, la API no arranca. Al arrancar crea la cuenta si falta y, si la contraseña cambió, la actualiza. Cambiar el correo crea **otra** cuenta de propietario: borra la anterior a mano (SQL). Vacías: no se crea ninguna cuenta, pero vaciarlas **no** borra una cuenta que ya existe: sigue entrando con su última contraseña. Borrar la fila del propietario tampoco cierra sus sesiones; si la cuenta estuvo comprometida, rota además `JWT_SECRET` (todos los usuarios vuelven a iniciar sesión). |
 | `JWT_EXPIRATION_MS` | api | `86400000` | Vigencia del token (24 h). |
+| `TEACHER_SIGNUP_CODE` | — | — | **Eliminada.** Cada organización tiene su código de docentes, que su `ADMIN` ve y regenera. Si sigue definida, se ignora. |
 | `CORS_ALLOWED_ORIGINS` | api | `http://localhost:3000` | Orígenes del frontend, separados por comas. |
+| `MAX_IN_PROGRESS_PER_ORGANIZATION` | api | `30` | Entregas `QUEUED`, `RUNNING` o `RETRYING` que una organización puede tener a la vez; por encima la entrega recibe 429. Acota el gasto en sandbox y DeepSeek. |
 | `PORT` / `SERVER_PORT` | api | `8080` | Puerto HTTP. Railway define `PORT`. |
 | `SPRING_DATASOURCE_URL`, `_USERNAME`, `_PASSWORD` | api, worker | PostgreSQL local | Base de datos. Solo la API migra con Flyway. |
 | `RABBITMQ_HOST`, `_PORT`, `_USER`, `_PASSWORD` | api, worker | RabbitMQ local | Cola de evaluaciones. |

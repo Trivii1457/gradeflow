@@ -19,6 +19,9 @@ public class ReportEntity {
     @Column(name = "submission_id")
     private UUID submissionId;
 
+    @Column(name = "organization_id", nullable = false)
+    private UUID organizationId;
+
     @Column(name = "final_score", nullable = false, precision = 3, scale = 2)
     private BigDecimal finalScore;
 
@@ -32,8 +35,9 @@ public class ReportEntity {
     protected ReportEntity() {
     }
 
-    ReportEntity(UUID submissionId, Report report) {
+    ReportEntity(UUID submissionId, UUID organizationId, Report report) {
         this.submissionId = submissionId;
+        this.organizationId = organizationId;
         this.finalScore = report.finalScore();
         this.body = report;
         this.createdAt = Instant.now();

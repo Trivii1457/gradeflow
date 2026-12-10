@@ -40,8 +40,7 @@ import org.testcontainers.junit.jupiter.Testcontainers;
 @Testcontainers
 @SpringBootTest(webEnvironment = SpringBootTest.WebEnvironment.RANDOM_PORT)
 @TestPropertySource(properties = {
-        "security.jwt.secret=test-secret-test-secret-test-secret-0123",
-        "security.teacher-signup-code=test-code"
+        "security.jwt.secret=test-secret-test-secret-test-secret-0123"
 })
 class ReportApiIntegrationTest {
 
@@ -161,7 +160,8 @@ class ReportApiIntegrationTest {
 
     private String graded(String[] ctx) {
         String id = submit(ctx);
-        reports.save(UUID.fromString(id), REPORT);
+        reports.save(UUID.fromString(id), jdbc.queryForObject("select organization_id from submissions where id = ?::uuid",
+                UUID.class, id), REPORT);
         setStatus(id, "GRADED");
         return id;
     }
@@ -181,9 +181,24 @@ class ReportApiIntegrationTest {
                 Map.class).getBody().get("submissionId");
     }
 
+    private String organization;
+
+    /** Signs up this test's organization once and returns its slug. */
+    private String organization() {
+        if (organization == null) {
+            organization = "org-" + UUID.randomUUID().toString().substring(0, 8);
+            assertThat(rest.postForEntity("/api/v1/organizations", Map.of("organizationName", "Org", "slug", organization,
+                    "plan", "BASIC", "email", "owner@example.com", "password", "Password123!", "fullName", "Owner"),
+                    Map.class).getStatusCode()).isEqualTo(HttpStatus.CREATED);
+        }
+        return organization;
+    }
+
     private String register(String email, String role) {
-        return (String) rest.postForEntity("/api/v1/auth/register", Map.of("email", email, "password",
-                "Password123!", "fullName", role, "role", role, "teacherCode", "test-code"), Map.class)
+        String teacherCode = jdbc.queryForObject("select teacher_code from organizations where slug = ?", String.class,
+                organization());
+        return (String) rest.postForEntity("/api/v1/auth/register", Map.of("organization", organization, "email", email,
+                "password", "Password123!", "fullName", role, "role", role, "teacherCode", teacherCode), Map.class)
                 .getBody().get("accessToken");
     }
 

@@ -26,7 +26,8 @@ Genéralos antes de empezar y guárdalos en un gestor de contraseñas. No los po
 | Secreto | Cómo generarlo |
 |---|---|
 | `JWT_SECRET` | `openssl rand -base64 48` |
-| `TEACHER_SIGNUP_CODE` | `openssl rand -hex 16` (se lo das solo a los docentes) |
+| `PLATFORM_ADMIN_PASSWORD` | `openssl rand -base64 24` (contraseña de la cuenta del propietario; de 8 a 72 bytes) |
+| `PLATFORM_ADMIN_EMAIL` | no es secreto: el correo con el que entrarás al panel del propietario |
 | `RABBITMQ_DEFAULT_PASS` | `openssl rand -hex 24` |
 | `RABBITMQ_DEFAULT_USER` | un nombre fijo, por ejemplo `gradeflow` |
 | `DEEPSEEK_API_KEY` | panel de DeepSeek, sección de claves |
@@ -79,10 +80,11 @@ Variables (pestaña `Variables`; Railway pasa a Docker como argumento de constru
 | `RABBITMQ_PASSWORD` | `${{RabbitMQ.RABBITMQ_DEFAULT_PASS}}` |
 | `REDIS_URL` | `${{Redis.REDIS_URL}}` |
 | `JWT_SECRET` | el secreto generado |
-| `TEACHER_SIGNUP_CODE` | el secreto generado |
+| `PLATFORM_ADMIN_EMAIL` | el correo del propietario |
+| `PLATFORM_ADMIN_PASSWORD` | el secreto generado |
 | `CORS_ALLOWED_ORIGINS` | origen(es) del frontend separados por comas, por ejemplo `https://gradeflow-frontend-production.up.railway.app,http://localhost:3000` |
 
-`APP` falta o vale otra cosa: la construcción falla con `build argument APP must be app-api or app-worker`. `JWT_SECRET` o `TEACHER_SIGNUP_CODE` ausentes: la aplicación no arranca y el log nombra la variable (`Could not resolve placeholder '...'`).
+`APP` falta o vale otra cosa: la construcción falla con `build argument APP must be app-api or app-worker`. `JWT_SECRET` ausente: la aplicación no arranca y el log nombra la variable (`Could not resolve placeholder '...'`). `PLATFORM_ADMIN_EMAIL` y `PLATFORM_ADMIN_PASSWORD` van juntas: con solo una, con un correo no válido o con una contraseña fuera de 8 a 72 bytes la API no arranca y el log dice cuál (`Set both PLATFORM_ADMIN_EMAIL and PLATFORM_ADMIN_PASSWORD, or neither`, `PLATFORM_ADMIN_EMAIL is not a valid email address`, `PLATFORM_ADMIN_PASSWORD must be 8 to 72 bytes long`); sin ninguna de las dos arranca sin cuenta de propietario. `TEACHER_SIGNUP_CODE` ya no existe: si sigue definida de una versión anterior, bórrala (se ignora).
 
 ### 3.4 app-worker
 
@@ -105,23 +107,40 @@ Orden obligatorio:
 
 1. Postgres, Redis y RabbitMQ en estado `Active`.
 2. `app-api`: al arrancar aplica las migraciones de Flyway. Espera a que el healthcheck pase.
-3. `app-worker`.
+3. `app-worker`, enseguida: valida el esquema al arrancar, así que necesita que la API ya haya migrado.
 
-Si despliegas el worker antes, falla con `missing table [assignments]` hasta que la API haya migrado; basta con redesplegarlo después.
+Si despliegas el worker antes, falla con `missing table [...]` o `missing column [...]` hasta que la API haya migrado; basta con redesplegarlo después. Los dos servicios se despliegan solos con cada push a la rama, a la vez: si el worker cae así, redespliégalo cuando el healthcheck de la API esté en verde.
+
+La migración V8 crea el rol de base de datos `gradeflow_tenant` (seguridad por filas, ver [arquitectura](architecture.md#organizaciones-y-aislamiento)), así que el usuario de `SPRING_DATASOURCE_USERNAME` debe poder hacer `CREATE ROLE`. El usuario `postgres` que crea la plantilla de Railway puede; si usas otro usuario sin ese permiso, Flyway falla con `permission denied to create role`.
+
+**Cuenta del propietario.** Con `PLATFORM_ADMIN_EMAIL` y `PLATFORM_ADMIN_PASSWORD` definidas, `app-api` crea la cuenta al arrancar. Entra con `POST /api/v1/auth/platform/login` (`{ "email", "password" }`) o desde la pantalla del propietario del frontend (`/plataforma/login`); el login de organizaciones no la acepta.
+
+### 4.1 Actualizar a la versión con organizaciones (una sola vez)
+
+Pasa de la versión sin organizaciones a la 1.1.0 sin perder datos:
+
+1. Toma un backup manual de Postgres (sección 10). Las migraciones no se deshacen.
+2. Prepara los valores del propietario y compruébalos antes de desplegar: `PLATFORM_ADMIN_EMAIL` y `PLATFORM_ADMIN_PASSWORD` van las dos, y la contraseña debe tener de 8 a 72 **bytes** (`printf '%s' '<contraseña>' | wc -c`; una letra con tilde cuenta 2). Un valor inválido impide arrancar a la API nueva.
+3. Sube primero el commit nuevo a tu fork (push o `Sync fork` en GitHub, en la rama que despliegan los servicios). **No guardes ni apliques variables antes:** el commit anterior todavía necesita `TEACHER_SIGNUP_CODE`, y aplicar variables redespliega el commit que esté en la rama. Railway agrupa los cambios de variables en un cambio pendiente (staged) hasta que pulsas `Deploy`: en `app-api` haz en ese mismo cambio las tres ediciones (borra `TEACHER_SIGNUP_CODE`, añade `PLATFORM_ADMIN_EMAIL` y `PLATFORM_ADMIN_PASSWORD`) y aplícalo cuando el commit nuevo ya esté en el fork. Si el push ya desplegó la versión nueva con las variables viejas no pasa nada: arranca sin propietario e ignora `TEACHER_SIGNUP_CODE`; aplica el cambio pendiente a continuación.
+4. Espera el healthcheck de `app-api` (aplica V7 y V8). **Flyway confirma V7 y V8 antes de que la aplicación termine de arrancar:** si la API nueva no pasa el healthcheck, Railway sigue sirviendo la versión anterior sobre el esquema nuevo, y esa versión no puede escribir en él (500 al registrarse, al crear cursos y al entregar). Corrige la causa (logs, sección 12) y redespliega la versión nueva enseguida; volver al código anterior no sirve (sección 8).
+5. El worker también se despliega solo con el push. Si cayó por validación del esquema (`missing table [...]`, `missing column [...]`) porque arrancó antes de que la API migrara, redespliégalo cuando la API esté sana. El worker anterior no conoce `reports.organization_id`, así que una entrega que evalúe en ese intervalo falla al guardar y se reintenta; si agota los intentos queda `FAILED` y el docente la reencola.
+6. Avisa a los usuarios: **todas las sesiones dejan de valer** (los tokens anteriores no llevan organización y reciben 401) y deben iniciar sesión otra vez en la organización `demo` (ruta `/o/demo/login` del frontend). Todos los datos y usuarios existentes, incluidos los de ejemplo, están en `demo`, con plan `PRO`; los `ADMIN` existentes son `ADMIN` de `demo`.
+7. El código de docentes de `demo` lo generó la migración. Su `ADMIN` debe generar uno nuevo (`POST /api/v1/organization/teacher-code`, o el botón de su pantalla) antes de repartirlo.
+8. Ejecuta la prueba de humo (sección 5) y entra al panel del propietario.
 
 ## 5. Comprobar con la prueba de humo
 
 Desde tu máquina:
 
 ```bash
-read -rs -p 'TEACHER_SIGNUP_CODE: ' TEACHER_SIGNUP_CODE && echo   # no queda en el historial
-export TEACHER_SIGNUP_CODE
 bash scripts/smoke.sh https://<DOMINIO-DE-PRODUCCION>
 ```
 
+No necesita ningún código ni secreto: da de alta una organización nueva, lee su código de docentes con `GET /api/v1/organization`, registra docente y estudiante en ella y recorre el flujo. Al final da de alta una segunda organización y comprueba que su `ADMIN` recibe 404 en la entrega y el reporte de la primera, y que el curso de la primera no aparece en su `GET /api/v1/courses`.
+
 Se invoca con `bash` porque el bit de ejecución se puede perder al clonar o editar desde Windows.
 
-Espera hasta 180 s la calificación y termina con `OK`. Si la primera entrega ya está calificada cuando se envía la segunda, avisa de que no pudo comprobar la regla de una entrega en curso y sigue. En un fallo imprime el paso, el estado HTTP y el detalle del error; nunca tokens ni contraseñas. Crea usuarios `smoke-...@example.com` y un curso `smoke-...` en cada ejecución (puedes borrarlos con SQL cuando quieras).
+Espera hasta 180 s la calificación y termina con `OK`. Si la primera entrega ya está calificada cuando se envía la segunda, avisa de que no pudo comprobar la regla de una entrega en curso y sigue. En un fallo imprime el paso, el estado HTTP y el detalle del error; nunca tokens ni contraseñas. Crea en cada ejecución dos organizaciones `smoke-...` (plan `BASIC`), sus usuarios `smoke-...@example.com` y un curso; quedan visibles en el panel del propietario y se pueden suspender desde él. No hay endpoint para borrarlas.
 
 Además, comprueba a mano:
 
@@ -129,15 +148,16 @@ Además, comprueba a mano:
 - La cola `submissions.evaluate.dlq` está vacía (sección 9).
 - Los logs de `app-api` y `app-worker` no contienen secretos.
 
-## 6. Crear un ADMIN por SQL
+## 6. Crear otro ADMIN de una organización por SQL
 
-No hay endpoint que cree administradores. Registra al usuario como estudiante desde la API y asciéndelo. En Railway: `Postgres`, `Data`, `Query` (o `railway connect Postgres`):
+Cada organización nace con un `ADMIN`, el que la dio de alta. No hay endpoint para crear otro. Registra al usuario como estudiante en esa organización y asciéndelo. En Railway: `Postgres`, `Data`, `Query` (o `railway connect Postgres`). El correo solo es único dentro de una organización, así que filtra también por el slug:
 
 ```sql
-UPDATE users SET role = 'ADMIN' WHERE email = '<correo>';
+UPDATE users SET role = 'ADMIN'
+WHERE email = '<correo>' AND organization_id = (SELECT id FROM organizations WHERE slug = '<slug>');
 ```
 
-El usuario debe volver a iniciar sesión para recibir un token con el nuevo rol.
+El usuario debe volver a iniciar sesión para recibir un token con el nuevo rol. No conviertas a nadie en `PLATFORM_ADMIN` por SQL: esa cuenta sale de las variables (sección 4).
 
 ## 7. Rotar secretos
 
@@ -146,7 +166,9 @@ Cambia la variable en el servicio y redespliega (Railway lo propone al guardar).
 | Secreto | Efecto y pasos |
 |---|---|
 | `JWT_SECRET` | Invalida todas las sesiones; todos deben iniciar sesión de nuevo. Redespliega `app-api`. |
-| `TEACHER_SIGNUP_CODE` | Solo afecta a registros futuros de docentes. Redespliega `app-api`. |
+| `PLATFORM_ADMIN_PASSWORD` | Cambia la variable y redespliega `app-api`: al arrancar actualiza la contraseña de la cuenta. Los tokens ya emitidos siguen valiendo hasta que expiran. |
+| `PLATFORM_ADMIN_EMAIL` | Cambiar el correo **no** renombra la cuenta: crea una segunda cuenta de propietario. Borra la anterior a mano: `DELETE FROM users WHERE role = 'PLATFORM_ADMIN' AND email = '<correo anterior>';`. Vaciar las dos variables **no** borra la cuenta existente: sigue entrando con su última contraseña. Borrar la fila tampoco cierra sus sesiones (sus tokens valen hasta que expiran); si la cuenta estuvo comprometida, rota además `JWT_SECRET` (todos los usuarios vuelven a iniciar sesión). |
+| Código de docentes | Es de cada organización y lo regenera su `ADMIN` (`POST /api/v1/organization/teacher-code`). El anterior deja de valer al instante; los docentes ya registrados no se ven afectados. |
 | Contraseña de Postgres | Usa el botón `Regenerate` del servicio Postgres (pestaña `Config`, sección `Connection`, ver databases/database-view en la documentación de Railway): es la vía soportada, porque cambiarla a mano solo cambia uno de los dos lados. La contraseña anterior deja de funcionar de inmediato para todo lo que tenga una copia, así que `app-api` y `app-worker` fallan hasta que los redespliegues (`Redeploy`) para que tomen el nuevo valor de las variables de referencia. Hay un corte breve. |
 | `RABBITMQ_DEFAULT_PASS` | Cambiar la variable no basta: RabbitMQ solo la lee la primera vez que crea el usuario. Ejecuta en el servicio `rabbitmqctl change_password <usuario> <nueva>`, actualiza la variable y redespliega API y worker. Los mensajes en cola se conservan. |
 | `DEEPSEEK_API_KEY` | Crea una clave nueva, actualiza `app-worker`, redespliega y revoca la anterior. Las entregas en curso pueden fallar y reintentar. |
@@ -155,7 +177,7 @@ Cambia la variable en el servicio y redespliega (Railway lo propone al guardar).
 ## 8. Volver a una versión anterior
 
 - **Solo código, sin migraciones nuevas entre versiones:** en cada servicio, `Deployments`, el despliegue bueno anterior, `Redeploy`. Despliega `app-api` y `app-worker` a la misma versión.
-- **Flyway no deshace nada.** Las migraciones aplicadas quedan aplicadas y el esquema nuevo no vuelve atrás por revertir el código. Algunas son destructivas (V5 elimina `source_code`; V6 elimina `compilation_results`), así que una versión anterior que dependa de esas columnas no funcionará con el esquema nuevo. Si una migración nueva salió mal, restaura el backup de Postgres tomado antes del despliegue (sección 10) y despliega el código anterior.
+- **Flyway no deshace nada.** Las migraciones aplicadas quedan aplicadas y el esquema nuevo no vuelve atrás por revertir el código. Algunas son destructivas (V5 elimina `source_code`; V6 elimina `compilation_results`), así que una versión anterior que dependa de esas columnas no funcionará con el esquema nuevo. Tampoco se puede volver a la versión sin organizaciones sobre el esquema de V7 y V8: sus inserciones no llevan `organization_id`, que es obligatorio. Si una migración nueva salió mal, restaura el backup de Postgres tomado antes del despliegue (sección 10) y despliega el código anterior.
 - Antes de cualquier despliegue que incluya una migración nueva, toma un backup manual.
 - Flyway valida las migraciones ya aplicadas: no edites una migración publicada, añade una nueva.
 
@@ -181,6 +203,7 @@ Para reencolar, el docente del curso o un ADMIN llama a `POST /api/v1/submission
 
 - **Railway:** en la página `Usage` del workspace, botón `Set Usage Limits`: define una alerta por correo personalizada y un límite duro para `Compute Usage`. Al alcanzar el límite duro los servicios quedan fuera de línea, incluida la API. Revisa el consumo de las VMs del sandbox tras la primera semana.
 - **DeepSeek:** el servicio es de saldo prepagado; carga una cantidad acotada y no activas recarga automática. Cada entrega con reintentos consume hasta 3 llamadas.
+- **Por organización:** cualquiera puede dar de alta una organización gratis, así que `app-api` limita las entregas en curso (`QUEUED`, `RUNNING` o `RETRYING`) de cada organización a `MAX_IN_PROGRESS_PER_ORGANIZATION` (30 si no la defines); por encima la entrega recibe 429. Si una organización abusa, suspéndela desde el panel del propietario: sus entregas pendientes ya no se evalúan (sección 12).
 
 ## 12. Qué mirar cuando algo falla
 
@@ -193,5 +216,11 @@ Para reencolar, el docente del curso o un ADMIN llama a `POST /api/v1/submission
 | `smoke.sh` termina en `FAILED` | Logs de `app-worker` (sandbox, token, clave de DeepSeek) y la DLQ. |
 | El worker dice `RAILWAY_SANDBOX_TOKEN is required` | Falta `RAILWAY_SANDBOX_TOKEN` (o `RAILWAY_ENVIRONMENT_ID`) con `SANDBOX_PROVIDER=railway`. |
 | Error CORS en el navegador | `CORS_ALLOWED_ORIGINS` debe contener exactamente el origen del frontend (esquema y sin barra final). |
-| `401` tras un despliegue | Se rotó `JWT_SECRET`: iniciar sesión de nuevo. |
+| `401` tras un despliegue | Se rotó `JWT_SECRET`, o es el primer despliegue con organizaciones (los tokens anteriores no llevan organización): iniciar sesión de nuevo. |
+| `app-api` no arranca con `PLATFORM_ADMIN_...` en el log | Falta una de las dos variables del propietario o su valor no es válido (sección 3.3). |
+| Flyway falla en V8 con `permission denied to create role` | El usuario de la base de datos no puede crear roles; usa el usuario `postgres` de Railway (sección 4). |
+| Un usuario no puede entrar y recibe `Organization is suspended` | El propietario suspendió su organización; se reactiva desde el panel (`PUT /api/v1/platform/organizations/{id}/active`). |
+| Entregas de una organización suspendida terminan en `FAILED` | Suspender detiene las evaluaciones pendientes: el worker marca `FAILED` cada entrega de esa organización sin llamar al sandbox ni a DeepSeek y lo anota en el log (`Submission <id> failed: its organization is suspended`). Tras reactivarla, el docente del curso o un `ADMIN` las reencola con `POST /api/v1/submissions/{id}/retry`. |
+| Una entrega recibe 429 `Your organization has too many submissions being evaluated...` | La organización alcanzó `MAX_IN_PROGRESS_PER_ORGANIZATION` (sección 11); se libera a medida que el worker termina. |
+| Un docente no puede registrarse: `Invalid teacher signup code` | El código es por organización; el `ADMIN` puede haberlo regenerado. |
 | Gasto inesperado | VMs de sandbox sin destruir, o reencolados en bucle hacia DeepSeek. |

@@ -4,6 +4,7 @@ import static org.assertj.core.api.Assertions.assertThat;
 import static org.assertj.core.api.Assertions.assertThatThrownBy;
 import static org.mockito.Mockito.when;
 
+import com.autograder.identity.OrganizationRepository;
 import com.autograder.shared.AuthenticatedUser;
 import com.autograder.shared.BusinessException;
 import com.autograder.shared.UserRole;
@@ -22,9 +23,12 @@ import org.mockito.junit.jupiter.MockitoExtension;
 @ExtendWith(MockitoExtension.class)
 class CourseServiceTest {
 
+    static final UUID ORG = UUID.randomUUID();
+
     @Mock CourseRepository courses;
     @Mock CourseEnrollmentRepository enrollments;
     @Mock AssignmentRepository assignments;
+    @Mock OrganizationRepository organizations;
 
     CourseService service;
     UUID courseId;
@@ -32,16 +36,16 @@ class CourseServiceTest {
 
     @BeforeEach
     void setUp() {
-        service = new CourseService(courses, enrollments, assignments);
+        service = new CourseService(courses, enrollments, assignments, organizations);
         courseId = UUID.randomUUID();
         teacherId = UUID.randomUUID();
     }
 
     @Test
     void rejectsTeacherCreatingAssignmentInAnotherTeachersCourse() {
-        Course course = new Course(courseId, "Course", "", "ABCDEFGH", teacherId, Instant.now());
+        Course course = new Course(courseId, ORG, "Course", "", "ABCDEFGH", teacherId, Instant.now());
         when(courses.findById(courseId)).thenReturn(Optional.of(course));
-        AuthenticatedUser otherTeacher = new AuthenticatedUser(UUID.randomUUID(), "other@example.com", UserRole.TEACHER);
+        AuthenticatedUser otherTeacher = new AuthenticatedUser(UUID.randomUUID(), "other@example.com", UserRole.TEACHER, ORG, "org");
 
         assertThatThrownBy(() -> service.createAssignment(otherTeacher, courseId, "Task", "", "PYTHON", null, null))
                 .isInstanceOf(BusinessException.class)
@@ -50,8 +54,8 @@ class CourseServiceTest {
 
     @Test
     void rejectsStudentJoiningUnknownInviteCode() {
-        when(courses.findByInviteCode("UNKNOWN")).thenReturn(Optional.empty());
-        AuthenticatedUser student = new AuthenticatedUser(UUID.randomUUID(), "student@example.com", UserRole.STUDENT);
+        when(courses.findByInviteCodeAndOrganizationId("UNKNOWN", ORG)).thenReturn(Optional.empty());
+        AuthenticatedUser student = new AuthenticatedUser(UUID.randomUUID(), "student@example.com", UserRole.STUDENT, ORG, "org");
 
         assertThatThrownBy(() -> service.join(student, "unknown"))
                 .isInstanceOf(BusinessException.class)
@@ -59,15 +63,15 @@ class CourseServiceTest {
     }
 
     private Assignment ownedAssignment() {
-        Course course = new Course(courseId, "Course", "", "ABCDEFGH", teacherId, Instant.now());
+        Course course = new Course(courseId, ORG, "Course", "", "ABCDEFGH", teacherId, Instant.now());
         when(courses.findById(courseId)).thenReturn(Optional.of(course));
-        Assignment assignment = new Assignment(UUID.randomUUID(), courseId, "Task", "", "PYTHON", null, Instant.now());
+        Assignment assignment = new Assignment(UUID.randomUUID(), ORG, courseId, "Task", "", "PYTHON", null, Instant.now());
         when(assignments.findById(assignment.getId())).thenReturn(Optional.of(assignment));
         return assignment;
     }
 
     private AuthenticatedUser owner() {
-        return new AuthenticatedUser(teacherId, "t@example.com", UserRole.TEACHER);
+        return new AuthenticatedUser(teacherId, "t@example.com", UserRole.TEACHER, ORG, "org");
     }
 
     private void assertStatus(Runnable call, int status) {
@@ -78,7 +82,7 @@ class CourseServiceTest {
     @Test
     void onlyCourseTeacherOrAdminSetsTestCases() {
         Assignment a = ownedAssignment();
-        AuthenticatedUser other = new AuthenticatedUser(UUID.randomUUID(), "o@example.com", UserRole.TEACHER);
+        AuthenticatedUser other = new AuthenticatedUser(UUID.randomUUID(), "o@example.com", UserRole.TEACHER, ORG, "org");
         assertStatus(() -> service.setTestCases(other, a.getId(), List.of()), 403);
         service.setTestCases(owner(), a.getId(), List.of(new TestCase("t1", "1", "1", false)));
         assertThat(a.getTestCases()).hasSize(1);

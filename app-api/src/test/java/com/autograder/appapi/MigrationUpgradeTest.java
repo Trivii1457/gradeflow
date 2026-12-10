@@ -12,7 +12,7 @@ import org.testcontainers.containers.PostgreSQLContainer;
 import org.testcontainers.junit.jupiter.Container;
 import org.testcontainers.junit.jupiter.Testcontainers;
 
-/** A database that already has data at V4 must survive V5 and V6 (developers upgrade in place). */
+/** Databases that already have data must survive every later migration (production upgrades in place). */
 @Testcontainers
 class MigrationUpgradeTest {
 
@@ -27,7 +27,12 @@ class MigrationUpgradeTest {
     private Flyway flyway(String target) {
         return Flyway.configure()
                 .dataSource(postgres.getJdbcUrl(), postgres.getUsername(), postgres.getPassword())
-                .locations("classpath:db/migration").target(target).load();
+                .locations("classpath:db/migration").target(target).cleanDisabled(false).load();
+    }
+
+    @org.junit.jupiter.api.BeforeEach
+    void emptyDatabase() {
+        flyway("latest").clean(); // both tests share the container
     }
 
     @Test
@@ -62,13 +67,67 @@ class MigrationUpgradeTest {
                 () -> insertLimited(jdbc, sub(11), "RUNNING"));
     }
 
+    @Test
+    void migratesV6DataIntoTheDemoOrganization() {
+        flyway("6").migrate();
+        JdbcTemplate jdbc = new JdbcTemplate(new DriverManagerDataSource(
+                postgres.getJdbcUrl(), postgres.getUsername(), postgres.getPassword()));
+        String course2 = "00000000-0000-0000-0000-0000000000c2";
+        String assignment2 = "00000000-0000-0000-0000-0000000000a2";
+        jdbc.update("INSERT INTO users VALUES (?::uuid, 's@x.io', 'h', 'Stu', 'STUDENT', now())", STUDENT);
+        jdbc.update("INSERT INTO users VALUES (?::uuid, 'a@x.io', 'h', 'Adm', 'ADMIN', now())", ADMIN);
+        for (String[] c : new String[][] {{COURSE, "ABCD1234", ASSIGNMENT}, {course2, "EFGH5678", assignment2}}) {
+            jdbc.update("INSERT INTO courses (id, name, invite_code, teacher_id, created_at)"
+                    + " VALUES (?::uuid, 'C', ?, ?::uuid, now())", c[0], c[1], ADMIN);
+            jdbc.update("INSERT INTO course_enrollments VALUES (gen_random_uuid(), ?::uuid, ?::uuid, now())", c[0], STUDENT);
+            jdbc.update("INSERT INTO assignments (id, title, language, created_at, course_id)"
+                    + " VALUES (?::uuid, 'A', 'PYTHON', now(), ?::uuid)", c[2], c[0]);
+        }
+        jdbc.update("INSERT INTO submissions (id, assignment_id, student_id, status, files, limited, created_at, updated_at)"
+                + " VALUES (?::uuid, ?::uuid, ?::uuid, 'GRADED', '{\"main.py\":\"x\"}'::jsonb, TRUE, now(), now())",
+                sub(1), ASSIGNMENT, STUDENT);
+        jdbc.update("INSERT INTO reports VALUES (?::uuid, 4.5, '{}'::jsonb, now())", sub(1));
+
+        flyway("latest").migrate();
+
+        List<Map<String, Object>> orgs = jdbc.queryForList(
+                "SELECT id::text AS id, slug, name, plan, active, teacher_code FROM organizations");
+        assertThat(orgs).hasSize(1);
+        Map<String, Object> demo = orgs.get(0);
+        assertThat(demo).containsEntry("slug", "demo").containsEntry("name", "GradeFlow Demo")
+                .containsEntry("plan", "PRO").containsEntry("active", true);
+        assertThat((String) demo.get("teacher_code")).isNotBlank();
+        for (String table : List.of("users", "courses", "course_enrollments", "assignments", "submissions", "reports")) {
+            assertThat(jdbc.queryForObject("SELECT count(*) FROM " + table, Integer.class)).as(table).isPositive();
+            assertThat(jdbc.queryForObject("SELECT count(*) FROM " + table
+                    + " WHERE organization_id IS DISTINCT FROM ?::uuid", Integer.class, demo.get("id"))).as(table).isZero();
+        }
+        assertThat(jdbc.queryForList("SELECT table_name FROM information_schema.columns WHERE column_name = 'organization_id'"
+                + " AND is_nullable = 'NO'", String.class)).containsExactlyInAnyOrder(
+                "courses", "course_enrollments", "assignments", "submissions", "reports");
+
+        // email is unique per organization; only the platform owner has no organization
+        jdbc.update("INSERT INTO organizations (id, name, slug, plan) VALUES (gen_random_uuid(), 'Other', 'other', 'BASIC')");
+        String insertUser = "INSERT INTO users (id, email, password_hash, full_name, role, created_at, organization_id)"
+                + " VALUES (gen_random_uuid(), 's@x.io', 'h', 'S', ?, now(), (SELECT id FROM organizations WHERE slug = ?))";
+        jdbc.update(insertUser, "STUDENT", "other");
+        org.junit.jupiter.api.Assertions.assertThrows(org.springframework.dao.DuplicateKeyException.class,
+                () -> jdbc.update(insertUser, "TEACHER", "demo"));
+        org.junit.jupiter.api.Assertions.assertThrows(org.springframework.dao.DataIntegrityViolationException.class,
+                () -> jdbc.update(insertUser, "STUDENT", "none"));
+        jdbc.update(insertUser, "PLATFORM_ADMIN", "none");
+        org.junit.jupiter.api.Assertions.assertThrows(org.springframework.dao.DuplicateKeyException.class,
+                () -> jdbc.update(insertUser, "PLATFORM_ADMIN", "none"));
+    }
+
     private static String sub(int n) {
         return "10000000-0000-0000-0000-0000000000%02d".formatted(n);
     }
 
     private static void insertLimited(JdbcTemplate jdbc, String id, String status) {
-        jdbc.update("INSERT INTO submissions (id, assignment_id, student_id, status, files, limited, created_at, updated_at)"
-                + " VALUES (?::uuid, ?::uuid, ?::uuid, ?, '{\"main.py\":\"x\"}'::jsonb, TRUE, now(), now())",
+        jdbc.update("INSERT INTO submissions (id, assignment_id, student_id, status, files, limited, created_at, updated_at,"
+                + " organization_id) VALUES (?::uuid, ?::uuid, ?::uuid, ?, '{\"main.py\":\"x\"}'::jsonb, TRUE, now(), now(),"
+                + " (SELECT id FROM organizations WHERE slug = 'demo'))",
                 id, ASSIGNMENT, STUDENT, status);
     }
 

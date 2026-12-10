@@ -17,7 +17,10 @@ public class User {
     @Id
     private UUID id;
 
-    @Column(nullable = false, unique = true)
+    @Column(name = "organization_id")
+    private UUID organizationId;
+
+    @Column(nullable = false)
     private String email;
 
     @Column(name = "password_hash", nullable = false)
@@ -36,8 +39,9 @@ public class User {
     protected User() {
     }
 
-    public User(UUID id, String email, String passwordHash, String fullName, UserRole role, Instant createdAt) {
+    public User(UUID id, UUID organizationId, String email, String passwordHash, String fullName, UserRole role, Instant createdAt) {
         this.id = id;
+        this.organizationId = organizationId;
         this.email = email;
         this.passwordHash = passwordHash;
         this.fullName = fullName;
@@ -46,9 +50,12 @@ public class User {
     }
 
     public UUID getId() { return id; }
+    public UUID getOrganizationId() { return organizationId; }
     public String getEmail() { return email; }
     public String getPasswordHash() { return passwordHash; }
     public String getFullName() { return fullName; }
     public UserRole getRole() { return role; }
     public Instant getCreatedAt() { return createdAt; }
+
+    public void setPasswordHash(String passwordHash) { this.passwordHash = passwordHash; }
 }

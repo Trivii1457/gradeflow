@@ -22,12 +22,15 @@ public class JwtTokenService {
         this.expirationMs = expirationMs;
     }
 
-    public String generate(User user) {
+    /** organizationSlug is null only for the platform owner, who has no organization. */
+    public String generate(User user, String organizationSlug) {
         Date now = new Date();
         return Jwts.builder()
                 .subject(user.getId().toString())
                 .claim("email", user.getEmail())
                 .claim("role", user.getRole().name())
+                .claim("org", user.getOrganizationId() == null ? null : user.getOrganizationId().toString())
+                .claim("orgSlug", organizationSlug)
                 .issuedAt(now)
                 .expiration(new Date(now.getTime() + expirationMs))
                 .signWith(key)
@@ -37,10 +40,17 @@ public class JwtTokenService {
     public AuthenticatedUser parse(String token) {
         Claims claims = Jwts.parser().verifyWith(key).build()
                 .parseSignedClaims(token).getPayload();
+        UserRole role = UserRole.valueOf(claims.get("role", String.class));
+        String organization = claims.get("org", String.class);
+        if (organization == null && role != UserRole.PLATFORM_ADMIN) {
+            throw new IllegalArgumentException("Token has no organization");
+        }
         return new AuthenticatedUser(
                 java.util.UUID.fromString(claims.getSubject()),
                 claims.get("email", String.class),
-                UserRole.valueOf(claims.get("role", String.class)));
+                role,
+                organization == null ? null : java.util.UUID.fromString(organization),
+                claims.get("orgSlug", String.class));
     }
 
     public long getExpirationMs() {

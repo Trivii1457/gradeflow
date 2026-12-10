@@ -3,6 +3,7 @@ package com.autograder.orchestrator;
 import static org.assertj.core.api.Assertions.assertThat;
 import static org.assertj.core.api.Assertions.assertThatThrownBy;
 import static org.mockito.ArgumentMatchers.any;
+import static org.mockito.ArgumentMatchers.eq;
 import static org.mockito.Mockito.inOrder;
 import static org.mockito.Mockito.mock;
 import static org.mockito.Mockito.never;
@@ -14,6 +15,7 @@ import com.autograder.aievaluation.AiEvaluationException;
 import com.autograder.assignments.Assignment;
 import com.autograder.assignments.AssignmentRepository;
 import com.autograder.grading.ReportService;
+import com.autograder.identity.OrganizationRepository;
 import com.autograder.sandbox.SandboxException;
 import com.autograder.sandbox.SandboxExecutor;
 import com.autograder.sandbox.SandboxResult;
@@ -50,11 +52,14 @@ import org.springframework.transaction.support.TransactionTemplate;
 @MockitoSettings(strictness = Strictness.LENIENT)
 class EvaluationServiceTest {
 
+    static final UUID ORG = UUID.randomUUID();
+
     @Mock SubmissionRepository submissions;
     @Mock AssignmentRepository assignments;
     @Mock SandboxExecutor sandbox;
     @Mock AiEvaluationPort ai;
     @Mock ReportService reports;
+    @Mock OrganizationRepository organizations;
 
     EvaluationService service;
     Assignment assignment;
@@ -66,13 +71,13 @@ class EvaluationServiceTest {
 
     @BeforeEach
     void setUp() {
-        service = new EvaluationService(submissions, assignments, sandbox, ai, reports,
+        service = new EvaluationService(submissions, assignments, organizations, sandbox, ai, reports,
                 new TransactionTemplate(mock(PlatformTransactionManager.class)));
-        assignment = new Assignment(UUID.randomUUID(), null, "Sum", "Add two numbers", "PYTHON", null, Instant.now());
+        assignment = new Assignment(UUID.randomUUID(), ORG, null, "Sum", "Add two numbers", "PYTHON", null, Instant.now());
         assignment.getTestCases().add(new TestCase("a", "1 2", "3", false));
         assignment.getTestCases().add(new TestCase("b", "2 2", "4", true));
         assignment.getRubric().add(new Criterion("Style", "Readable", 5));
-        submission = new Submission(assignment.getId(), null, Map.of("main.py", "print(1)"), false);
+        submission = new Submission(ORG, assignment.getId(), null, Map.of("main.py", "print(1)"), false);
         when(submissions.findById(submission.getId())).thenReturn(Optional.of(submission));
         when(assignments.findById(assignment.getId())).thenReturn(Optional.of(assignment));
         when(submissions.transition(any(), any(), any())).thenAnswer(i -> {
@@ -103,7 +108,7 @@ class EvaluationServiceTest {
         order.verify(sandbox).run(submission.getFiles(), List.of("1 2", "2 2"));
         order.verify(ai).review(any(), any(), any(), any());
         ArgumentCaptor<Report> report = ArgumentCaptor.forClass(Report.class);
-        order.verify(reports).save(any(), report.capture());
+        order.verify(reports).save(eq(submission.getId()), eq(ORG), report.capture());
         assertThat(report.getValue().finalScore()).isEqualByComparingTo("5.00");
         assertThat(report.getValue().tests()).hasSize(2); // hidden cases stay in the stored report
         assertThat(statuses).last().isEqualTo(SubmissionStatus.GRADED);
@@ -143,7 +148,7 @@ class EvaluationServiceTest {
         service.evaluate(submission.getId());
         assertThat(statuses).last().isEqualTo(SubmissionStatus.GRADED);
         ArgumentCaptor<Report> report = ArgumentCaptor.forClass(Report.class);
-        verify(reports).save(any(), report.capture());
+        verify(reports).save(any(), any(), report.capture());
         assertThat(report.getValue().testsPassed()).isZero();
     }
 
@@ -183,13 +188,13 @@ class EvaluationServiceTest {
         org.mockito.Mockito.doThrow(aiFailure).when(ai).review(any(), any(), any(), any());
         assertThatThrownBy(() -> service.evaluate(submission.getId())).isSameAs(aiFailure);
         assertThat(statuses).last().isEqualTo(SubmissionStatus.RETRYING);
-        verify(reports, never()).save(any(), any());
+        verify(reports, never()).save(any(), any(), any());
     }
 
     @Test
     void anyRuntimeExceptionMarksRetrying() {
         sandboxReturns(0, "3", "4");
-        org.mockito.Mockito.doThrow(new IllegalStateException("db")).when(reports).save(any(), any());
+        org.mockito.Mockito.doThrow(new IllegalStateException("db")).when(reports).save(any(), any(), any());
         assertThatThrownBy(() -> service.evaluate(submission.getId())).isInstanceOf(IllegalStateException.class);
         assertThat(statuses).last().isEqualTo(SubmissionStatus.RETRYING);
     }
@@ -211,6 +216,14 @@ class EvaluationServiceTest {
     }
 
     @Test
+    void suspendedOrganizationMarksFailedWithoutSandboxOrAi() {
+        when(organizations.existsByIdAndActiveFalse(ORG)).thenReturn(true);
+        service.evaluate(submission.getId());
+        assertThat(statuses).containsExactly(SubmissionStatus.FAILED);
+        verifyNoInteractions(sandbox, ai, reports);
+    }
+
+    @Test
     void failureToMarkRetryingKeepsTheOriginalException() {
         SandboxException original = new SandboxException("docker down");
         when(sandbox.run(any(), any())).thenThrow(original);
@@ -226,7 +239,7 @@ class EvaluationServiceTest {
         sandboxReturns(0, "3", "4");
         refused.add(SubmissionStatus.GRADED);
         service.evaluate(submission.getId());
-        verify(reports, never()).save(any(), any());
+        verify(reports, never()).save(any(), any(), any());
     }
 
     @Test

@@ -16,12 +16,12 @@ public class MeController {
         this.currentUser = currentUser;
     }
 
-    public record MeResponse(UUID id, String email, UserRole role) { }
+    public record MeResponse(UUID id, String email, UserRole role, UUID organizationId, String organizationSlug) { }
 
     // ponytail: reads the token only; no DB lookup, so it can lag behind profile changes until the token expires.
     @GetMapping("/api/v1/me")
     public MeResponse me() {
         AuthenticatedUser user = currentUser.requireUser();
-        return new MeResponse(user.userId(), user.email(), user.role());
+        return new MeResponse(user.userId(), user.email(), user.role(), user.organizationId(), user.organizationSlug());
     }
 }
