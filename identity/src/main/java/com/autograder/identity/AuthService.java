@@ -7,6 +7,7 @@ import java.security.MessageDigest;
 import java.security.SecureRandom;
 import java.time.Instant;
 import java.util.HexFormat;
+import java.util.List;
 import java.util.Locale;
 import java.util.Optional;
 import java.util.Set;
@@ -95,9 +96,21 @@ public class AuthService {
     @Transactional(readOnly = true)
     public AuthResult login(String slug, String email, String password) {
         String normalizedEmail = normalizeEmail(email);
-        Organization organization = organizations.findBySlug(normalizeSlug(slug)).orElse(null);
-        User user = authenticate(organization == null ? Optional.empty()
-                : users.findByOrganizationIdAndEmail(organization.getId(), normalizedEmail), password);
+        Optional<User> account;
+        if (slug == null || slug.isBlank()) {
+            // Without an organization: the account whose password matches; the same email and password in two organizations is ambiguous.
+            List<User> matching = users.findByEmailAndOrganizationIdIsNotNull(normalizedEmail).stream()
+                    .filter(u -> passwordEncoder.matches(password, u.getPasswordHash())).toList();
+            if (matching.size() > 1) {
+                throw new BusinessException(409, "This account exists in several organizations; sign in with the organization");
+            }
+            account = matching.stream().findFirst();
+        } else {
+            account = organizations.findBySlug(normalizeSlug(slug))
+                    .flatMap(o -> users.findByOrganizationIdAndEmail(o.getId(), normalizedEmail));
+        }
+        User user = authenticate(account, password);
+        Organization organization = organizations.findById(user.getOrganizationId()).orElseThrow();
         requireActive(organization); // after the password, so only the account holder learns of the suspension
         return result(user, organization);
     }
