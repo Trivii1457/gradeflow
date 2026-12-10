@@ -1,4 +1,4 @@
-# GradeFlow Backend
+# GradeFlow Backend 
 
 GradeFlow califica código Python automáticamente para varias instituciones a la vez. Cada organización (un colegio, una universidad) se da de alta sola, elige un plan y tiene sus propios usuarios y datos. Un docente crea cursos y asignaciones con casos de prueba y rúbrica; un estudiante entrega uno o varios archivos `.py`; un worker los ejecuta en un sandbox, una IA (DeepSeek) evalúa la rúbrica y la API entrega una nota de 0 a 5 con reporte y anotaciones por línea.
 
